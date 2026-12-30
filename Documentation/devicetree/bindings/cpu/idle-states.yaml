@@ -427,6 +427,12 @@ patternProperties:
         description:
           A string used as a descriptive name for the idle state.
 
+      idle-state-disabled-by-default:
+        description:
+          If present, the idle state is registered disabled in cpuidle at boot
+          and remains inactive until explicitly enabled by userspace.
+        type: boolean
+
     additionalProperties: false
 
     required:
