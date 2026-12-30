@@ -336,6 +336,7 @@ struct ufs_qcom_host {
 
 	struct icc_path *icc_ddr;
 	struct icc_path *icc_cpu;
+	u32 icc_mem_bw;
 
 #ifdef CONFIG_SCSI_UFS_CRYPTO
 	struct qcom_ice *ice;

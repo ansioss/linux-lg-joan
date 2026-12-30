@@ -916,20 +916,41 @@ static void ufs_qcom_dev_ref_clk_ctrl(struct ufs_qcom_host *host, bool enable)
 static int ufs_qcom_icc_set_bw(struct ufs_qcom_host *host, u32 mem_bw, u32 cfg_bw)
 {
 	struct device *dev = host->hba->dev;
+	bool vote_avg = of_device_is_compatible(dev->of_node,
+						"qcom,msm8998-ufshc");
+	u32 mem_avg = vote_avg ? mem_bw : 0;
+	u32 cfg_avg = vote_avg ? cfg_bw : 0;
 	int ret;
 
-	ret = icc_set_bw(host->icc_ddr, 0, mem_bw);
+	/*
+	 * SMD-RPM interconnects on MSM8998 (A1NOC -> SNOC -> BIMC) forward
+	 * sum_avg (avg_bw) to RPM_BUS_MASTER_REQ / RPM_BUS_SLAVE_REQ, whereas
+	 * avg_bw == 0 leaves RPM-owned fabrics pinned at 19.2 MHz XO. Keep
+	 * other SoCs on peak-only (0, peak_bw) requests, and drop both back to
+	 * (0, 0) when clocks gate idle.
+	 */
+	ret = icc_set_bw(host->icc_ddr, mem_avg, mem_bw);
 	if (ret < 0) {
 		dev_err(dev, "failed to set bandwidth request: %d\n", ret);
 		return ret;
 	}
 
-	ret = icc_set_bw(host->icc_cpu, 0, cfg_bw);
+	ret = icc_set_bw(host->icc_cpu, cfg_avg, cfg_bw);
 	if (ret < 0) {
+		u32 prev_avg = vote_avg ? host->icc_mem_bw : 0;
+		int rb_ret;
+
 		dev_err(dev, "failed to set bandwidth request: %d\n", ret);
+		rb_ret = icc_set_bw(host->icc_ddr, prev_avg, host->icc_mem_bw);
+		if (rb_ret < 0) {
+			dev_err(dev, "failed to roll back DDR bandwidth: %d\n",
+				rb_ret);
+			host->icc_mem_bw = mem_bw;
+		}
 		return ret;
 	}
 
+	host->icc_mem_bw = mem_bw;
 	return 0;
 }
 
@@ -1297,6 +1318,12 @@ static struct ufs_dev_quirk ufs_qcom_dev_fixups[] = {
 static void ufs_qcom_fixup_dev_quirks(struct ufs_hba *hba)
 {
 	ufshcd_fixup_dev_quirks(hba, ufs_qcom_dev_fixups);
+
+	if (of_device_is_compatible(hba->dev->of_node, "qcom,msm8998-ufshc") &&
+	    hba->dev_info.wmanufacturerid == UFS_VENDOR_SAMSUNG &&
+	    hba->dev_info.model &&
+	    !strcmp(hba->dev_info.model, "KLUCG4J1ED-B0C1"))
+		hba->dev_quirks |= UFS_DEVICE_QUIRK_HOST_PA_SAVECONFIGTIME;
 }
 
 static u32 ufs_qcom_get_ufs_hci_version(struct ufs_hba *hba)
