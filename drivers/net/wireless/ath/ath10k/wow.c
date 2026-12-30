@@ -5,6 +5,7 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+#include <linux/if_ether.h>
 #include "mac.h"
 
 #include <net/mac80211.h>
@@ -347,6 +348,8 @@ static int ath10k_vif_wow_set_wakeups(struct ath10k_vif *arvif,
 				new_pattern = old_pattern;
 				new_pattern.pkt_offset += WOW_HDR_LEN - ETH_HLEN;
 			}
+		} else {
+			new_pattern = old_pattern;
 		}
 
 		if (WARN_ON(new_pattern.pattern_len > WOW_MAX_PATTERN_SIZE))
@@ -365,6 +368,32 @@ static int ath10k_vif_wow_set_wakeups(struct ath10k_vif *arvif,
 			return ret;
 		}
 
+		pattern_id++;
+		__set_bit(WOW_PATTERN_MATCH_EVENT, &wow_mask);
+	}
+
+	/*
+	 * Match incoming EAPOL (0x888e) frames while WoWLAN is active on an
+	 * associated STA so WPA2/WPA3 group-key (GTK) rekeys wake the host
+	 * instead of timing out at the AP during long s2idle sleep.
+	 */
+	if (arvif->vdev_type == WMI_VDEV_TYPE_STA && arvif->is_up &&
+	    (wowlan->disconnect || wowlan->magic_pkt || wowlan->any) &&
+	    pattern_id < ar->wow.max_num_patterns) {
+		static const u8 eapol_pat[2] = { 0x88, 0x8e };
+		static const u8 eapol_msk[2] = { 0xff, 0xff };
+		int pkt_offset = ar->wmi.rx_decap_mode == ATH10K_HW_TXRX_NATIVE_WIFI ?
+				 (WOW_HDR_LEN - 2) : offsetof(struct ethhdr, h_proto);
+
+		ret = ath10k_wmi_wow_add_pattern(ar, arvif->vdev_id,
+						 pattern_id,
+						 eapol_pat, eapol_msk,
+						 sizeof(eapol_pat), pkt_offset);
+		if (ret) {
+			ath10k_warn(ar, "failed to add EAPOL wow pattern to vdev %i: %d\n",
+				    arvif->vdev_id, ret);
+			return ret;
+		}
 		pattern_id++;
 		__set_bit(WOW_PATTERN_MATCH_EVENT, &wow_mask);
 	}
@@ -455,6 +484,7 @@ static int ath10k_wow_enable(struct ath10k *ar)
 	lockdep_assert_held(&ar->conf_mutex);
 
 	reinit_completion(&ar->target_suspend);
+	reinit_completion(&ar->wow.wakeup_completed);
 
 	ret = ath10k_wmi_wow_enable(ar);
 	if (ret) {
@@ -477,7 +507,13 @@ static int ath10k_wow_wakeup(struct ath10k *ar)
 
 	lockdep_assert_held(&ar->conf_mutex);
 
-	reinit_completion(&ar->wow.wakeup_completed);
+	/*
+	 * On target-initiated wakeups, WCN3990 delivers
+	 * WMI_TLV_WOW_WAKEUP_HOST_EVENTID as soon as CE IRQs resume, before
+	 * ath10k_wow_op_resume() runs. Do not wipe that completion.
+	 */
+	if (try_wait_for_completion(&ar->wow.wakeup_completed))
+		return 0;
 
 	ret = ath10k_wmi_wow_host_wakeup_ind(ar);
 	if (ret) {
