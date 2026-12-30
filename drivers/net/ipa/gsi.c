@@ -91,6 +91,7 @@
 #define GSI_CMD_TIMEOUT			50	/* milliseconds */
 
 #define GSI_CHANNEL_STOP_RETRIES	10
+#define GSI_QUIESCE_TIMEOUT		200	/* milliseconds */
 #define GSI_CHANNEL_MODEM_HALT_RETRIES	10
 #define GSI_CHANNEL_MODEM_FLOW_RETRIES	5	/* disable flow control only */
 
@@ -807,16 +808,29 @@ static struct gsi_trans *gsi_channel_trans_last(struct gsi_channel *channel)
 }
 
 /* Wait for transaction activity on a channel to complete */
-static void gsi_channel_trans_quiesce(struct gsi_channel *channel)
+static void gsi_channel_trans_quiesce(struct gsi_channel *channel, bool bounded)
 {
 	struct gsi_trans *trans;
 
 	/* Get the last transaction, and wait for it to complete */
 	trans = gsi_channel_trans_last(channel);
-	if (trans) {
+	if (!trans)
+		return;
+
+	/*
+	 * Before IPA v4.0 the completion may never arrive (see
+	 * __gsi_channel_stop()), so the opt-in suspend stop must not wait
+	 * without a bound; the channel stop that follows is bounded.
+	 */
+	if (!bounded)
 		wait_for_completion(&trans->completion);
-		gsi_trans_free(trans);
-	}
+	else if (!wait_for_completion_timeout(&trans->completion,
+					      msecs_to_jiffies(GSI_QUIESCE_TIMEOUT)))
+		dev_warn_ratelimited(channel->gsi->dev,
+				     "channel %u quiesce timed out, stopping anyway\n",
+				     gsi_channel_id(channel));
+
+	gsi_trans_free(trans);
 }
 
 /* Program a channel for use; there is no gsi_channel_deprogram() */
@@ -937,13 +951,28 @@ static int gsi_channel_stop_retry(struct gsi_channel *channel)
 	return ret;
 }
 
+/*
+ * GSI channel stop and start are skipped at suspend and resume prior to IPA
+ * v4.0, because GSI does not implement suspend/resume before then.  On IPA
+ * v3.1 (MSM8998) that leaves the channels running while system suspend gates
+ * the IPA core clock, stalling the interconnect when hardware issues a bus
+ * transaction without its clock.
+ *
+ * Read-only after load so the value cannot change between a suspend stop and
+ * its paired resume start; select via ipa.stop_on_suspend=1 on the cmdline.
+ */
+static bool stop_on_suspend = true;
+module_param(stop_on_suspend, bool, 0444);
+MODULE_PARM_DESC(stop_on_suspend,
+		 "Stop and start GSI channels across suspend on IPA below v4.0 (default on)");
+
 static int __gsi_channel_start(struct gsi_channel *channel, bool resume)
 {
 	struct gsi *gsi = channel->gsi;
 	int ret;
 
 	/* Prior to IPA v4.0 suspend/resume is not implemented by GSI */
-	if (resume && gsi->version < IPA_VERSION_4_0)
+	if (resume && gsi->version < IPA_VERSION_4_0 && !stop_on_suspend)
 		return 0;
 
 	mutex_lock(&gsi->mutex);
@@ -954,8 +983,13 @@ static int __gsi_channel_start(struct gsi_channel *channel, bool resume)
 	 * whatever held it has gone (an aggregation frame closing, the
 	 * modem coming back after a restart), so finish it first.
 	 */
-	if (gsi_channel_state(channel) == GSI_CHANNEL_STATE_STOP_IN_PROC)
-		(void)gsi_channel_stop_retry(channel);
+	if (gsi_channel_state(channel) == GSI_CHANNEL_STATE_STOP_IN_PROC) {
+		ret = gsi_channel_stop_retry(channel);
+		if (ret) {
+			mutex_unlock(&gsi->mutex);
+			return ret;
+		}
+	}
 
 	ret = gsi_channel_start_command(channel);
 
@@ -998,11 +1032,12 @@ static int __gsi_channel_stop(struct gsi_channel *channel, bool suspend)
 	 * ipa_runtime_suspend() with the device stuck in RPM_SUSPENDING, after
 	 * which every pm_runtime_get() fails and all uplink traffic is dropped.
 	 */
-	if (suspend && gsi->version < IPA_VERSION_4_0)
+	if (suspend && gsi->version < IPA_VERSION_4_0 && !stop_on_suspend)
 		return 0;
 
 	/* Wait for any underway transactions to complete before stopping. */
-	gsi_channel_trans_quiesce(channel);
+	gsi_channel_trans_quiesce(channel,
+				  suspend && gsi->version < IPA_VERSION_4_0);
 
 	mutex_lock(&gsi->mutex);
 
