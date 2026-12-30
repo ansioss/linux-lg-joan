@@ -166,6 +166,7 @@ struct msm_dsi_host {
 
 	struct drm_display_mode *mode;
 	struct drm_dsc_config *dsc;
+	struct mipi_dsi_device *dsc_device;
 	unsigned int dsc_slice_per_pkt;
 
 	/* connected device info */
@@ -1724,6 +1725,7 @@ static int dsi_host_attach(struct mipi_dsi_host *host,
 	msm_host->mode_flags = dsi->mode_flags;
 	if (dsi->dsc) {
 		msm_host->dsc = dsi->dsc;
+		msm_host->dsc_device = dsi;
 		if (dsi->mode_flags & MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT)
 			msm_host->dsc_slice_per_pkt = dsi->dsc->slice_count;
 		else
@@ -1735,6 +1737,10 @@ static int dsi_host_attach(struct mipi_dsi_host *host,
 					      MSM_DSI_6G_VER_MINOR_V2_1_0)) {
 			DRM_DEV_ERROR(&msm_host->pdev->dev,
 				      "RGB101010 not supported on this DSI controller\n");
+			if (msm_host->dsc_device == dsi) {
+				msm_host->dsc_device = NULL;
+				msm_host->dsc = NULL;
+			}
 			return -EINVAL;
 		}
 
@@ -1751,8 +1757,13 @@ static int dsi_host_attach(struct mipi_dsi_host *host,
 	}
 
 	ret = dsi_dev_attach(msm_host->pdev);
-	if (ret)
+	if (ret) {
+		if (msm_host->dsc_device == dsi) {
+			msm_host->dsc_device = NULL;
+			msm_host->dsc = NULL;
+		}
 		return ret;
+	}
 
 	DBG("id=%d", msm_host->id);
 
@@ -1765,6 +1776,9 @@ static int dsi_host_detach(struct mipi_dsi_host *host,
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
 
 	dsi_dev_detach(msm_host->pdev);
+	if (msm_host->dsc_device == dsi)
+		msm_host->dsc = NULL;
+	msm_host->dsc_device = NULL;
 
 	DBG("id=%d", msm_host->id);
 
@@ -1877,6 +1891,7 @@ static int dsi_host_parse_lane_data(struct msm_dsi_host *msm_host,
 
 static int dsi_populate_dsc_params(struct msm_dsi_host *msm_host, struct drm_dsc_config *dsc)
 {
+	bool dsc_scr1;
 	int ret;
 
 	if (dsc->bits_per_pixel & 0xf) {
@@ -1901,6 +1916,10 @@ static int dsi_populate_dsc_params(struct msm_dsi_host *msm_host, struct drm_dsc
 		return -EOPNOTSUPP;
 	}
 
+	dsc_scr1 = dsc->dsc_version_major == 1 &&
+		   dsc->dsc_version_minor == 1 &&
+		   dsc->first_line_bpg_offset == 15;
+
 	dsc->simple_422 = 0;
 	dsc->convert_rgb = 1;
 	dsc->vbr_enable = 0;
@@ -1908,12 +1927,16 @@ static int dsi_populate_dsc_params(struct msm_dsi_host *msm_host, struct drm_dsc
 	drm_dsc_set_const_params(dsc);
 	drm_dsc_set_rc_buf_thresh(dsc);
 
-	/* DPU supports only pre-SCR panels */
-	ret = drm_dsc_setup_rc_params(dsc, DRM_DSC_1_1_PRE_SCR);
+	/* Most DPU panels are pre-SCR; allow DSC 1.1 SCR1 panels (15 bpg offset) */
+	ret = drm_dsc_setup_rc_params(dsc,
+				      dsc_scr1 ? DRM_DSC_1_2_444 : DRM_DSC_1_1_PRE_SCR);
 	if (ret) {
 		DRM_DEV_ERROR(&msm_host->pdev->dev, "could not find DSC RC parameters\n");
 		return ret;
 	}
+
+	if (dsc_scr1)
+		dsc->first_line_bpg_offset = 15;
 
 	dsc->initial_scale_value = drm_dsc_initial_scale_value(dsc);
 	dsc->line_buf_depth = dsc->bits_per_component + 1;
@@ -2584,6 +2607,14 @@ int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
 				  const struct drm_display_mode *mode)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	struct mipi_dsi_device *dsi = msm_host->dsc_device;
+	const struct drm_dsc_config *mode_dsc = NULL;
+
+	if (dsi && dsi->get_mode_dsc_config) {
+		mode_dsc = dsi->get_mode_dsc_config(dsi, mode);
+		if (!mode_dsc)
+			return -EINVAL;
+	}
 
 	if (msm_host->mode) {
 		drm_mode_destroy(msm_host->dev, msm_host->mode);
@@ -2596,6 +2627,14 @@ int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
 		return -ENOMEM;
 	}
 
+	/* Validation must not change the currently running mode's DSC state. */
+	if (mode_dsc) {
+		*msm_host->dsc = *mode_dsc;
+		msm_host->dsc_slice_per_pkt =
+			(dsi->mode_flags & MIPI_DSI_MODE_DSC_ALL_SLICES_IN_PKT) ?
+			mode_dsc->slice_count : 1;
+	}
+
 	return 0;
 }
 
@@ -2603,12 +2642,22 @@ enum drm_mode_status msm_dsi_host_check_dsc(struct mipi_dsi_host *host,
 					    const struct drm_display_mode *mode)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
-	struct drm_dsc_config *dsc = msm_host->dsc;
+	struct mipi_dsi_device *dsi = msm_host->dsc_device;
+	const struct drm_dsc_config *dsc = msm_host->dsc;
 	int pic_width = mode->hdisplay;
 	int pic_height = mode->vdisplay;
 
-	if (!msm_host->dsc)
+	if (dsi && dsi->get_mode_dsc_config) {
+		dsc = dsi->get_mode_dsc_config(dsi, mode);
+		if (!dsc)
+			return MODE_BAD;
+	}
+
+	if (!dsc)
 		return MODE_OK;
+
+	if (!dsc->slice_width || !dsc->slice_height)
+		return MODE_BAD;
 
 	if (pic_width % dsc->slice_width) {
 		pr_err("DSI: pic_width %d has to be multiple of slice %d\n",
