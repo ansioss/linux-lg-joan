@@ -55,6 +55,8 @@ struct msm_dp_display_private {
 
 	struct mutex plugged_lock;
 	bool plugged;
+	/* between link preparation and post_disable, with plugged_lock */
+	bool prepared;
 
 	struct drm_device *drm_dev;
 
@@ -337,10 +339,15 @@ static bool msm_dp_display_host_phy_init(struct msm_dp_display_private *dp)
 		dp->msm_dp_display.connector_type, dp->core_initialized,
 		dp->phy_initialized);
 
-	if (!dp->phy_initialized) {
-		msm_dp_ctrl_phy_init(dp->ctrl);
+	if (!dp->phy_initialized || !msm_dp_ctrl_phy_is_active(dp->ctrl)) {
+		bool was_init = dp->phy_initialized;
+
+		if (msm_dp_ctrl_phy_init(dp->ctrl)) {
+			dp->phy_initialized = false;
+			return false;
+		}
 		dp->phy_initialized = true;
-		return true;
+		return !was_init;
 	}
 
 	return false;
@@ -417,6 +424,9 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 
 	guard(mutex)(&dp->plugged_lock);
 
+	if (dp->plugged)
+		return 0;
+
 	ret = pm_runtime_resume_and_get(&pdev->dev);
 	if (ret) {
 		DRM_ERROR("failed to pm_runtime_resume\n");
@@ -424,10 +434,19 @@ static int msm_dp_hpd_plug_handle(struct msm_dp_display_private *dp)
 	}
 
 	msm_dp_aux_enable_xfers(dp->aux, true);
+	msm_dp_aux_set_oob_hpd(dp->aux, true);
 
 	msm_dp_display_host_phy_init(dp);
 
 	ret = msm_dp_display_process_hpd_high(dp);
+	if (ret) {
+		msm_dp_aux_set_oob_hpd(dp->aux, false);
+		msm_dp_aux_enable_xfers(dp->aux, false);
+		if (!dp->msm_dp_display.is_edp && !dp->prepared)
+			msm_dp_display_host_phy_exit(dp);
+		pm_runtime_put_sync(&pdev->dev);
+		return ret;
+	}
 
 	drm_dbg_dp(dp->drm_dev, "After, type=%d sink_count=%d\n",
 			dp->msm_dp_display.connector_type,
@@ -456,25 +475,22 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
 {
 	struct platform_device *pdev = dp->msm_dp_display.pdev;
 
+	guard(mutex)(&dp->plugged_lock);
+	if (!dp->plugged)
+		return 0;
+
 	dp->panel->video_test = false;
 
+	msm_dp_aux_set_oob_hpd(dp->aux, false);
 	msm_dp_aux_enable_xfers(dp->aux, false);
 
 	drm_dbg_dp(dp->drm_dev, "Before, type=%d sink_count=%d\n",
 			dp->msm_dp_display.connector_type,
 			dp->link->sink_count);
 
-	guard(mutex)(&dp->plugged_lock);
-	if (!dp->plugged)
-		return 0;
-
 	/* Don't forget modes for eDP */
 	if (!dp->msm_dp_display.is_edp)
 		drm_edid_connector_update(dp->msm_dp_display.connector, NULL);
-
-	/* triggered by irq_hdp with sink_count = 0 */
-	if (dp->link->sink_count == 0)
-		msm_dp_display_host_phy_exit(dp);
 
 	/*
 	 * We don't need separate work for disconnect as
@@ -492,6 +508,13 @@ static int msm_dp_hpd_unplug_handle(struct msm_dp_display_private *dp)
 	drm_dbg_dp(dp->drm_dev, "After, type=%d, sink_count=%d\n",
 			dp->msm_dp_display.connector_type,
 			dp->link->sink_count);
+
+	/*
+	 * If the display is on, its disable path still needs the PHY and lets
+	 * go of it. Otherwise nothing would, and USB3 can't have it back.
+	 */
+	if (!dp->msm_dp_display.is_edp && !dp->prepared)
+		msm_dp_display_host_phy_exit(dp);
 
 	if (dp->plugged) {
 		pm_runtime_put_sync(&pdev->dev);
@@ -640,13 +663,16 @@ static int msm_dp_display_prepare_link(struct msm_dp_display_private *dp)
 		return rc;
 	}
 
-	if (dp->link->sink_count == 0)
-		return -ENOTCONN;
-
-	if (!msm_dp_display->power_on) {
+	mutex_lock(&dp->plugged_lock);
+	dp->prepared = true;
+	if (dp->link->sink_count != 0 && !msm_dp_display->power_on) {
 		msm_dp_display_host_phy_init(dp);
 		force_link_train = true;
 	}
+	mutex_unlock(&dp->plugged_lock);
+
+	if (dp->link->sink_count == 0)
+		return -ENOTCONN;
 
 	rc = msm_dp_ctrl_on_link(dp->ctrl, dp->panel);
 	if (rc) {
@@ -673,6 +699,8 @@ static int msm_dp_display_enable(struct msm_dp_display_private *dp,
 	rc = msm_dp_ctrl_on_stream(dp->ctrl, msm_dp_panel);
 	if (!rc)
 		msm_dp_display->power_on = true;
+	else
+		msm_dp_ctrl_off_link(dp->ctrl, msm_dp_panel);
 
 	return rc;
 }
@@ -733,12 +761,6 @@ static int msm_dp_display_disable(struct msm_dp_display_private *dp,
 		msm_dp_link_psm_config(dp->link, &msm_dp_panel->link_info, true);
 
 	msm_dp_ctrl_off_link(dp->ctrl, msm_dp_panel);
-
-	if (dp->link->sink_count == 0)
-		/* re-init the PHY so that we can listen to Dongle disconnect */
-		msm_dp_ctrl_reinit_phy(dp->ctrl);
-	else
-		msm_dp_display_host_phy_exit(dp);
 
 	msm_dp_display->power_on = false;
 
@@ -915,34 +937,35 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
 		return status;
 	}
 
-	phy_deinit = msm_dp_display_host_phy_init(priv);
-
-	msm_dp_aux_enable_xfers(priv->aux, true);
-
+	/*
+	 * Look for a sink before taking the PHY, which may be running USB3
+	 * until there is one.
+	 */
 	ret = msm_dp_aux_is_link_connected(priv->aux);
 	DRM_DEBUG_DP("aux link status: %x\n", ret);
 	if (!priv->plugged && !ret) {
 		DRM_DEBUG_DP("aux not connected\n");
-		priv->plugged = false;
-		goto end;
+		pm_runtime_put_sync(&dp->pdev->dev);
+		return status;
 	}
+
+	phy_deinit = msm_dp_display_host_phy_init(priv);
+
+	msm_dp_aux_enable_xfers(priv->aux, true);
 
 	ret = drm_dp_read_dpcd_caps(priv->aux, dpcd);
 	if (ret) {
 		DRM_DEBUG_DP("failed to read caps\n");
-		priv->plugged = false;
 		goto end;
 	}
 
 	ret = drm_dp_read_desc(priv->aux, &desc, drm_dp_is_branch(dpcd));
 	if (ret) {
 		DRM_DEBUG_DP("failed to read desc\n");
-		priv->plugged = false;
 		goto end;
 	}
 
 	status = connector_status_connected;
-	priv->plugged = true;
 
 	if (drm_dp_read_sink_count_cap(connector, dpcd, &desc)) {
 		int sink_count = drm_dp_read_sink_count(priv->aux);
@@ -954,18 +977,13 @@ enum drm_connector_status msm_dp_bridge_detect(struct drm_bridge *bridge,
 	}
 
 end:
-	/*
-	 * If we detected the DPRX, leave the controller on so that it doesn't
-	 * lose the state.
-	 */
-	if (!priv->plugged) {
-		if (phy_deinit) {
+	if (phy_deinit) {
+		if (!priv->plugged)
 			msm_dp_aux_enable_xfers(priv->aux, false);
-			msm_dp_display_host_phy_exit(priv);
-		}
-
-		pm_runtime_put_sync(&dp->pdev->dev);
+		msm_dp_display_host_phy_exit(priv);
 	}
+
+	pm_runtime_put_sync(&dp->pdev->dev);
 
 	return status;
 }
@@ -1449,8 +1467,10 @@ void msm_dp_display_atomic_enable(struct msm_dp *msm_dp_display,
 	}
 
 	rc = msm_dp_display_enable(dp, dp->panel);
-	if (rc)
+	if (rc) {
 		DRM_ERROR("DP display enable failed, rc=%d\n", rc);
+		return;
+	}
 
 	rc = msm_dp_display_post_enable(msm_dp_display);
 	if (rc) {
@@ -1487,8 +1507,18 @@ void msm_dp_display_atomic_disable(struct msm_dp *dp)
 static void msm_dp_display_unprepare(struct msm_dp_display_private *dp)
 {
 	struct msm_dp *msm_dp_display = &dp->msm_dp_display;
+	bool was_prepared;
 
-	pm_runtime_put_sync(&msm_dp_display->pdev->dev);
+	/* Unplugged while on, or never got past link training */
+	mutex_lock(&dp->plugged_lock);
+	was_prepared = dp->prepared;
+	dp->prepared = false;
+	if (!msm_dp_display->is_edp && !dp->plugged)
+		msm_dp_display_host_phy_exit(dp);
+	mutex_unlock(&dp->plugged_lock);
+
+	if (was_prepared)
+		pm_runtime_put_sync(&msm_dp_display->pdev->dev);
 
 	drm_dbg_dp(dp->drm_dev, "type=%d Done\n", msm_dp_display->connector_type);
 }
@@ -1551,12 +1581,17 @@ void msm_dp_bridge_hpd_notify(struct drm_bridge *bridge,
 	struct msm_dp_bridge *msm_dp_bridge = to_dp_bridge(bridge);
 	struct msm_dp *msm_dp_display = msm_dp_bridge->msm_dp_display;
 	struct msm_dp_display_private *dp = container_of(msm_dp_display, struct msm_dp_display_private, msm_dp_display);
+	bool already_plugged;
 	u32 hpd_link_status = 0;
 
 	if (pm_runtime_resume_and_get(&msm_dp_display->pdev->dev)) {
 		DRM_ERROR("failed to pm_runtime_resume\n");
 		return;
 	}
+
+	mutex_lock(&dp->plugged_lock);
+	already_plugged = dp->plugged;
+	mutex_unlock(&dp->plugged_lock);
 
 	hpd_link_status = msm_dp_aux_is_link_connected(dp->aux);
 
@@ -1567,7 +1602,7 @@ void msm_dp_bridge_hpd_notify(struct drm_bridge *bridge,
 		if (hpd_link_status == ISR_HPD_REPLUG_COUNT) {
 			msm_dp_hpd_unplug_handle(dp);
 			msm_dp_hpd_plug_handle(dp);
-		} else if (hpd_link_status == ISR_IRQ_HPD_PULSE_COUNT) {
+		} else if (hpd_link_status == ISR_IRQ_HPD_PULSE_COUNT || already_plugged) {
 			msm_dp_irq_hpd_handle(dp);
 		} else {
 			msm_dp_hpd_plug_handle(dp);

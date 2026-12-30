@@ -12,15 +12,19 @@
 #include <linux/kernel.h>
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/of_graph.h>
 #include <linux/phy/phy.h>
+#include <linux/phy/phy-qcom-qmp-usbc.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
 #include <linux/usb/typec.h>
+#include <linux/usb/typec_altmode.h>
 #include <linux/usb/typec_dp.h>
 #include <linux/usb/typec_mux.h>
 #include <dt-bindings/phy/phy-qcom-qmp.h>
@@ -567,6 +571,8 @@ struct qmp_usbc {
 	struct typec_mux_dev *mux;
 	enum typec_orientation orientation;
 	bool dp_only;
+	bool dp_claimed;
+	struct blocking_notifier_head usb3_notifier;
 
 	/* which half owns the lanes, see qmp_usbc_update_lanes() */
 	bool usb_on;
@@ -924,7 +930,13 @@ static int qmp_usbc_com_init(struct phy *phy, bool is_dp)
 	 * LG switches the TCSR PHY mode while the resets are held.
 	 * Writing it after deassert is the sequence that left the
 	 * previous combo attempt unable to bring the PHY up.
+	 * Also release the TCSR VLS I/O clamp when entering DP mode.
 	 */
+	if (is_dp) {
+		usleep_range(2000, 2500);
+		if (qmp->tcsr_map && qmp->vls_clamp_reg)
+			regmap_write(qmp->tcsr_map, qmp->vls_clamp_reg, 0);
+	}
 	qmp_usbc_set_phy_mode(qmp, is_dp);
 
 	ret = reset_control_bulk_deassert(qmp->num_resets, qmp->resets);
@@ -975,6 +987,11 @@ static int qmp_usbc_reset_mode(struct qmp_usbc *qmp, bool is_dp)
 		return ret;
 	}
 
+	if (is_dp) {
+		usleep_range(2000, 2500);
+		if (qmp->tcsr_map && qmp->vls_clamp_reg)
+			regmap_write(qmp->tcsr_map, qmp->vls_clamp_reg, 0);
+	}
 	qmp_usbc_set_phy_mode(qmp, is_dp);
 
 	ret = reset_control_bulk_deassert(qmp->num_resets, qmp->resets);
@@ -1307,6 +1324,20 @@ static int qcs615_qmp_calibrate_dp_phy(struct qmp_usbc *qmp)
 }
 
 /*
+ * Clear the PHY's AUX error latch at init and on AUX recalibration; MSM8998's
+ * DP controller lacks the controller-side PHY_AUX_INTERRUPT_CLEAR registers.
+ */
+static void msm8998_qmp_dp_aux_clear(struct qmp_usbc *qmp)
+{
+	void __iomem *dp_phy = qmp->dp_dp_phy;
+
+	readl(dp_phy + QSERDES_V3_8998_DP_PHY_AUX_INTERRUPT_STATUS);
+	writel(0x1f, dp_phy + QSERDES_V3_8998_DP_PHY_AUX_INTERRUPT_CLEAR);
+	writel(0x9f, dp_phy + QSERDES_V3_8998_DP_PHY_AUX_INTERRUPT_CLEAR);
+	writel(0x00, dp_phy + QSERDES_V3_8998_DP_PHY_AUX_INTERRUPT_CLEAR);
+}
+
+/*
  * LG's mdss_dp_phy_aux_setup() (drivers/video/fbdev/msm/mdss_dp_util.c)
  * powers the DP PHY up with PD_CTL = 0x3d, loads the AUX settings from
  * qcom,aux-cfg0..9-settings in msm8998-mdss.dtsi and writes 0x1e to the
@@ -1336,6 +1367,8 @@ static void msm8998_qmp_dp_aux_init(struct qmp_usbc *qmp)
 	writel(PHY_AUX_DEC_ERR_MASK | PHY_AUX_SYNC_ERR_MASK |
 	       PHY_AUX_ALIGN_ERR_MASK | PHY_AUX_REQ_ERR_MASK,
 	       dp_phy + QSERDES_V3_8998_DP_PHY_AUX_INTERRUPT_MASK);
+
+	msm8998_qmp_dp_aux_clear(qmp);
 }
 
 /*
@@ -1497,6 +1530,8 @@ static int msm8998_qmp_calibrate_dp_phy(struct qmp_usbc *qmp)
 {
 	static const u8 cfg1_settings[] = { 0x13, 0x23, 0x1d };
 
+	msm8998_qmp_dp_aux_clear(qmp);
+
 	qmp->dp_aux_cfg++;
 	qmp->dp_aux_cfg %= ARRAY_SIZE(cfg1_settings);
 	writel(cfg1_settings[qmp->dp_aux_cfg],
@@ -1596,11 +1631,28 @@ static int qmp_usbc_usb_power_off(struct phy *phy)
 static int qmp_usbc_update_lanes(struct qmp_usbc *qmp)
 {
 	const struct qmp_phy_cfg *cfg = qmp->cfg;
+	bool was_claimed = qmp->dp_claimed;
 	bool want_usb, want_dp;
-	int ret;
+	int ret = 0;
 
-	want_usb = qmp->usb_init_count && !qmp->dp_only;
-	want_dp = qmp->dp_init_count && (qmp->dp_only || !qmp->usb_init_count);
+	/*
+	 * Claim the PHY for DP only once a sink initializes DP while DP alt
+	 * mode is active (so a hub without a monitor keeps USB3 SuperSpeed),
+	 * and hold it until both DP init and DP alt mode have ended.
+	 */
+	if (qmp->dp_init_count && (qmp->dp_only || !qmp->mux))
+		qmp->dp_claimed = true;
+	else if (!qmp->dp_init_count && !qmp->dp_only)
+		qmp->dp_claimed = false;
+
+	want_usb = qmp->usb_init_count && !qmp->dp_claimed;
+	want_dp = qmp->dp_init_count && (qmp->dp_claimed || !qmp->usb_init_count);
+
+	if (qmp->mux && qmp->dp_claimed && !was_claimed) {
+		dev_dbg(qmp->dev, "USB3 off, DP takes the PHY\n");
+		blocking_notifier_call_chain(&qmp->usb3_notifier,
+					     QCOM_QMP_USBC_USB3_OFF, NULL);
+	}
 
 	if (qmp->usb_on && !want_usb) {
 		qmp_usbc_usb_power_off(qmp->usb_phy);
@@ -1620,14 +1672,20 @@ static int qmp_usbc_update_lanes(struct qmp_usbc *qmp)
 	if (want_usb && !qmp->usb_on) {
 		if (!qmp->mode_fresh || qmp->dp_mode) {
 			ret = qmp_usbc_reset_mode(qmp, false);
-			if (ret)
+			if (ret) {
+				if (qmp->dp_init_count || qmp->dp_only)
+					qmp->dp_claimed = was_claimed;
 				return ret;
+			}
 		}
 
 		qmp->mode_fresh = false;
 		ret = qmp_usbc_usb_power_on(qmp->usb_phy);
-		if (ret)
+		if (ret) {
+			if (qmp->dp_init_count || qmp->dp_only)
+				qmp->dp_claimed = was_claimed;
 			return ret;
+		}
 
 		qmp->usb_on = true;
 		dev_dbg(qmp->dev, "lanes on USB3\n");
@@ -1636,14 +1694,33 @@ static int qmp_usbc_update_lanes(struct qmp_usbc *qmp)
 	if (want_dp && !qmp->dp_on) {
 		if (!qmp->mode_fresh || !qmp->dp_mode) {
 			ret = qmp_usbc_reset_mode(qmp, true);
-			if (ret)
+			if (ret) {
+				qmp->dp_claimed = was_claimed;
+				if (!was_claimed && qmp->usb_init_count) {
+					if (!qmp_usbc_reset_mode(qmp, false) &&
+					    !qmp_usbc_usb_power_on(qmp->usb_phy)) {
+						qmp->usb_on = true;
+						if (qmp->mux)
+							blocking_notifier_call_chain(
+								&qmp->usb3_notifier,
+								QCOM_QMP_USBC_USB3_ON,
+								NULL);
+					}
+				}
 				return ret;
+			}
 		}
 
 		qmp->mode_fresh = false;
 		cfg->dp_aux_init(qmp);
 		qmp->dp_on = true;
 		dev_dbg(qmp->dev, "lanes on DP\n");
+	}
+
+	if (qmp->mux && !qmp->dp_claimed && was_claimed && !ret) {
+		dev_dbg(qmp->dev, "DP is done with the PHY, USB3 on\n");
+		blocking_notifier_call_chain(&qmp->usb3_notifier,
+					     QCOM_QMP_USBC_USB3_ON, NULL);
 	}
 
 	return 0;
@@ -1791,14 +1868,10 @@ static int qmp_usbc_dp_configure(struct phy *phy, union phy_configure_opts *opts
 
 	mutex_lock(&qmp->phy_mutex);
 
-	if (!qmp->dp_on) {
-		mutex_unlock(&qmp->phy_mutex);
-		return -EBUSY;
-	}
-
 	memcpy(&qmp->dp_opts, dp_opts, sizeof(*dp_opts));
 	if (qmp->dp_opts.set_voltages) {
-		cfg->configure_dp_tx(qmp);
+		if (qmp->dp_on)
+			cfg->configure_dp_tx(qmp);
 		qmp->dp_opts.set_voltages = 0;
 	}
 
@@ -1918,12 +1991,19 @@ static int qmp_usbc_dp_power_on(struct phy *phy)
 	/* Configure special DP tx tunings */
 	cfg->configure_dp_tx(qmp);
 
-	/* Configure link rate, swing, etc. */
+	/*
+	 * Configure link rate, swing, etc. Log failure without returning it:
+	 * msm_dp ignores phy_power_on()'s return code and always calls
+	 * phy_power_off(), so returning an error unbalances phy-core's
+	 * power_count and blocks subsequent link-rate fallbacks or replugs.
+	 */
 	ret = cfg->configure_dp_phy(qmp);
+	if (ret)
+		dev_err(qmp->dev, "DP PHY bring-up failed: %d\n", ret);
 
 	mutex_unlock(&qmp->phy_mutex);
 
-	return ret;
+	return 0;
 }
 
 static int qmp_usbc_dp_power_off(struct phy *phy)
@@ -2012,19 +2092,21 @@ static int __maybe_unused qmp_usbc_runtime_suspend(struct device *dev)
 {
 	struct qmp_usbc *qmp = dev_get_drvdata(dev);
 
+	mutex_lock(&qmp->phy_mutex);
+
 	dev_vdbg(dev, "Suspending QMP phy, mode:%d\n", qmp->mode);
 
-	if (!qmp->usb_init_count && !qmp->dp_init_count) {
-		dev_vdbg(dev, "PHY not initialized, bailing out\n");
+	if (!qmp->usb_on) {
+		dev_vdbg(dev, "PHY not active on USB, bailing out\n");
+		mutex_unlock(&qmp->phy_mutex);
 		return 0;
 	}
 
-	/* A parked USB3 half has no pipe clock to stop. */
-	if (qmp->usb_on) {
-		qmp_usbc_enable_autonomous_mode(qmp);
-		clk_disable_unprepare(qmp->pipe_clk);
-	}
+	qmp_usbc_enable_autonomous_mode(qmp);
+	clk_disable_unprepare(qmp->pipe_clk);
 	clk_bulk_disable_unprepare(qmp->num_clks, qmp->clks);
+
+	mutex_unlock(&qmp->phy_mutex);
 
 	return 0;
 }
@@ -2034,28 +2116,33 @@ static int __maybe_unused qmp_usbc_runtime_resume(struct device *dev)
 	struct qmp_usbc *qmp = dev_get_drvdata(dev);
 	int ret = 0;
 
+	mutex_lock(&qmp->phy_mutex);
+
 	dev_vdbg(dev, "Resuming QMP phy, mode:%d\n", qmp->mode);
 
-	if (!qmp->usb_init_count && !qmp->dp_init_count) {
-		dev_vdbg(dev, "PHY not initialized, bailing out\n");
+	if (!qmp->usb_on) {
+		dev_vdbg(dev, "PHY not active on USB, bailing out\n");
+		mutex_unlock(&qmp->phy_mutex);
 		return 0;
 	}
 
 	ret = clk_bulk_prepare_enable(qmp->num_clks, qmp->clks);
-	if (ret)
+	if (ret) {
+		mutex_unlock(&qmp->phy_mutex);
 		return ret;
-
-	if (!qmp->usb_on)
-		return 0;
+	}
 
 	ret = clk_prepare_enable(qmp->pipe_clk);
 	if (ret) {
 		dev_err(dev, "pipe_clk enable failed, err=%d\n", ret);
 		clk_bulk_disable_unprepare(qmp->num_clks, qmp->clks);
+		mutex_unlock(&qmp->phy_mutex);
 		return ret;
 	}
 
 	qmp_usbc_disable_autonomous_mode(qmp);
+
+	mutex_unlock(&qmp->phy_mutex);
 
 	return 0;
 }
@@ -2258,30 +2345,14 @@ static const struct clk_ops qmp_dp_pixel_clk_ops = {
 static int qmp_dp_link_clk_determine_rate(struct clk_hw *hw, struct clk_rate_request *req)
 {
 	const struct qmp_usbc *qmp = container_of(hw, struct qmp_usbc, dp_link_hw);
-	unsigned long rate;
+	unsigned long mult = qmp->cfg->dp_link_clk_x2 ? 2 : 1;
 
-	/*
-	 * Twice the link rate cannot be told apart from the link rate
-	 * (HBR x 2 is HBR2), so a doubled link clock offers whatever
-	 * phy_configure() last set. The clock controller divides it down.
-	 */
-	if (qmp->cfg->dp_link_clk_x2) {
-		rate = qmp_usbc_dp_link_clk_rate(qmp);
-		if (!rate)
-			return -EINVAL;
-
-		req->rate = rate;
+	if (req->rate == 162000000UL * mult ||
+	    req->rate == 270000000UL * mult ||
+	    req->rate == 540000000UL * mult)
 		return 0;
-	}
 
-	switch (req->rate) {
-	case 162000000:
-	case 270000000:
-	case 540000000:
-		return 0;
-	default:
-		return -EINVAL;
-	}
+	return -EINVAL;
 }
 
 static unsigned long qmp_dp_link_clk_recalc_rate(struct clk_hw *hw, unsigned long parent_rate)
@@ -2364,9 +2435,14 @@ static int qmp_usbc_typec_switch_set(struct typec_switch_dev *sw,
 				      enum typec_orientation orientation)
 {
 	struct qmp_usbc *qmp = typec_switch_get_drvdata(sw);
+	int ret;
 
 	if (orientation == qmp->orientation || orientation == TYPEC_ORIENTATION_NONE)
 		return 0;
+
+	ret = pm_runtime_resume_and_get(qmp->dev);
+	if (ret)
+		return ret;
 
 	mutex_lock(&qmp->phy_mutex);
 	qmp->orientation = orientation;
@@ -2388,6 +2464,7 @@ static int qmp_usbc_typec_switch_set(struct typec_switch_dev *sw,
 	}
 
 	mutex_unlock(&qmp->phy_mutex);
+	pm_runtime_put(qmp->dev);
 
 	return 0;
 }
@@ -2446,9 +2523,14 @@ static int qmp_usbc_typec_mux_set(struct typec_mux_dev *mux,
 	if (svid == USB_TYPEC_DP_SID && state->mode >= TYPEC_STATE_MODAL)
 		dp_only = true;
 
+	ret = pm_runtime_resume_and_get(qmp->dev);
+	if (ret)
+		return ret;
+
 	mutex_lock(&qmp->phy_mutex);
 	if (dp_only == qmp->dp_only) {
 		mutex_unlock(&qmp->phy_mutex);
+		pm_runtime_put(qmp->dev);
 		return 0;
 	}
 
@@ -2457,7 +2539,12 @@ static int qmp_usbc_typec_mux_set(struct typec_mux_dev *mux,
 
 	qmp->dp_only = dp_only;
 	ret = qmp_usbc_update_lanes(qmp);
+	if (ret) {
+		qmp->dp_only = !dp_only;
+		qmp_usbc_update_lanes(qmp);
+	}
 	mutex_unlock(&qmp->phy_mutex);
+	pm_runtime_put(qmp->dev);
 
 	return ret;
 }
@@ -2467,7 +2554,7 @@ static int qmp_usbc_typec_mux_register(struct qmp_usbc *qmp)
 	struct typec_mux_desc mux_desc = {};
 	struct device *dev = qmp->dev;
 
-	if (!qmp->dp_serdes)
+	if (!qmp->dp_serdes || !device_property_present(dev, "mode-switch"))
 		return 0;
 
 	mux_desc.drvdata = qmp;
@@ -2633,6 +2720,38 @@ static int qmp_usbc_parse_tcsr(struct qmp_usbc *qmp)
 	return 0;
 }
 
+int qcom_qmp_usbc_register_usb3_notifier(struct phy *phy,
+					 struct notifier_block *nb)
+{
+	struct qmp_usbc *qmp;
+	int ret;
+
+	if (!phy || phy->ops != &qmp_usbc_usb_phy_ops)
+		return -ENODEV;
+
+	qmp = phy_get_drvdata(phy);
+	if (!qmp->mux)
+		return -ENODEV;
+
+	mutex_lock(&qmp->phy_mutex);
+	ret = blocking_notifier_chain_register(&qmp->usb3_notifier, nb);
+	if (!ret && qmp->dp_claimed)
+		nb->notifier_call(nb, QCOM_QMP_USBC_USB3_OFF, NULL);
+	mutex_unlock(&qmp->phy_mutex);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(qcom_qmp_usbc_register_usb3_notifier);
+
+void qcom_qmp_usbc_unregister_usb3_notifier(struct phy *phy,
+					    struct notifier_block *nb)
+{
+	struct qmp_usbc *qmp = phy_get_drvdata(phy);
+
+	blocking_notifier_chain_unregister(&qmp->usb3_notifier, nb);
+}
+EXPORT_SYMBOL_GPL(qcom_qmp_usbc_unregister_usb3_notifier);
+
 static struct phy *qmp_usbc_phy_xlate(struct device *dev, const struct of_phandle_args *args)
 {
 	struct qmp_usbc *qmp = dev_get_drvdata(dev);
@@ -2672,6 +2791,7 @@ static int qmp_usbc_probe(struct platform_device *pdev)
 		return -EINVAL;
 
 	mutex_init(&qmp->phy_mutex);
+	BLOCKING_INIT_NOTIFIER_HEAD(&qmp->usb3_notifier);
 
 	ret = devm_regulator_bulk_get_const(qmp->dev, qmp->cfg->num_vregs,
 					    qmp->cfg->vreg_list, &qmp->vregs);
@@ -2702,14 +2822,18 @@ static int qmp_usbc_probe(struct platform_device *pdev)
 		goto err_node_put;
 
 	/*
-	 * The DP controller's output port points at this PHY, so msm-dp
-	 * looks for its next bridge here. Without one it defers forever and
-	 * holds up the whole MDSS component aggregate, DSI panel included.
+	 * With a DP input port (port@2), the PHY sits in the DRM bridge chain
+	 * between the DP controller and the USB-C connector's HPD bridge.
 	 */
 	if (qmp->dp_serdes) {
-		ret = drm_aux_bridge_register(dev);
-		if (ret)
-			goto err_node_put;
+		struct device_node *dp_port = of_graph_get_port_by_id(dev->of_node, 2);
+
+		if (dp_port) {
+			of_node_put(dp_port);
+			ret = drm_aux_bridge_register(dev);
+			if (ret)
+				goto err_node_put;
+		}
 	}
 
 	/*

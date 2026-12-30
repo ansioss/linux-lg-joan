@@ -24,6 +24,8 @@
 #include <linux/kernel.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_wakeirq.h>
+#include <linux/pm_wakeup.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
@@ -53,6 +55,8 @@
 #define TYPEC_VCONN_OVERCURR_STATUS		BIT(2)
 #define CC_ORIENTATION				BIT(1)
 #define CC_ATTACHED				BIT(0)
+#define TYPE_C_STATUS_4_RESUME_MASK \
+	(UFP_DFP_MODE_STATUS | TYPEC_VBUS_STATUS | CC_ORIENTATION | CC_ATTACHED)
 
 #define TYPE_C_CFG_REG				0x58
 #define FACTORY_MODE_DETECTION_EN		BIT(5)
@@ -86,6 +90,9 @@
 #define DFP_EN_CMD				BIT(1)	/* source only */
 #define TYPEC_DISABLE_CMD			BIT(0)
 
+/* Time for the TCPM to act on a plug event that woke the system */
+#define PMI8998_WAKEUP_MS			3000
+
 struct pmic_typec_pmi8998 {
 	struct device			*dev;
 	struct tcpm_port		*tcpm_port;
@@ -100,6 +107,14 @@ struct pmic_typec_pmi8998 {
 	bool				debouncing_cc;
 	bool				cc_change_pending;
 	struct delayed_work		cc_debounce_dwork;
+
+	bool				suspended;
+	bool				irq_while_suspended;
+	bool				detached_while_suspended;
+	bool				report_detach;
+	unsigned int			suspend_status4;
+	bool				suspend_status_valid;
+	struct work_struct		resume_work;
 
 	spinlock_t			lock;		/* Register atomicity */
 };
@@ -153,10 +168,29 @@ static void pmi8998_set_cc_debounce(struct pmic_typec_pmi8998 *port)
 static irqreturn_t pmi8998_typec_isr(int irq, void *dev_id)
 {
 	struct pmic_typec_pmi8998 *port = dev_id;
+	unsigned int stat = 0;
+	bool have_stat;
 	bool cc_change;
 	unsigned long flags;
 
+	pm_wakeup_event(port->dev, PMI8998_WAKEUP_MS);
+	have_stat = !pmi8998_read(port, TYPE_C_STATUS_4_REG, &stat);
+
 	spin_lock_irqsave(&port->lock, flags);
+
+	/*
+	 * The TCPM's clients (the USB controller, DP) may still be asleep, so
+	 * leave the event to pmi8998_resume_work(). The partner may be back by
+	 * then, so note here if it is gone.
+	 */
+	if (port->suspended) {
+		port->irq_while_suspended = true;
+		if (have_stat && !(stat & CC_ATTACHED))
+			port->detached_while_suspended = true;
+		spin_unlock_irqrestore(&port->lock, flags);
+		return IRQ_HANDLED;
+	}
+
 	cc_change = !port->debouncing_cc;
 	if (!cc_change)
 		port->cc_change_pending = true;
@@ -167,6 +201,63 @@ static irqreturn_t pmi8998_typec_isr(int irq, void *dev_id)
 		tcpm_cc_change(port->tcpm_port);
 
 	return IRQ_HANDLED;
+}
+
+static void pmi8998_resume_work(struct work_struct *work)
+{
+	struct pmic_typec_pmi8998 *port =
+		container_of(work, struct pmic_typec_pmi8998, resume_work);
+	unsigned int stat = 0, prev_stat = 0;
+	bool have_stat, prev_valid;
+	unsigned long flags;
+	bool changed;
+
+	have_stat = !pmi8998_read(port, TYPE_C_STATUS_4_REG, &stat);
+
+	spin_lock_irqsave(&port->lock, flags);
+	port->suspended = false;
+	changed = port->irq_while_suspended;
+	port->irq_while_suspended = false;
+	prev_valid = port->suspend_status_valid;
+	prev_stat = port->suspend_status4;
+	port->suspend_status_valid = false;
+	if (have_stat && prev_valid &&
+	    ((stat ^ prev_stat) & TYPE_C_STATUS_4_RESUME_MASK)) {
+		changed = true;
+		if ((prev_stat & CC_ATTACHED) && !(stat & CC_ATTACHED))
+			port->detached_while_suspended = true;
+	}
+	port->report_detach = port->detached_while_suspended;
+	port->detached_while_suspended = false;
+	spin_unlock_irqrestore(&port->lock, flags);
+
+	if (!changed && device_may_wakeup(port->dev))
+		return;
+
+	pm_wakeup_event(port->dev, PMI8998_WAKEUP_MS);
+	tcpm_vbus_change(port->tcpm_port);
+	tcpm_cc_change(port->tcpm_port);
+}
+
+static void pmi8998_port_suspend(struct pmic_typec *tcpm)
+{
+	struct pmic_typec_pmi8998 *port = tcpm->pmic_typec_pmi8998;
+	unsigned int stat = 0;
+	bool valid;
+	unsigned long flags;
+
+	valid = !pmi8998_read(port, TYPE_C_STATUS_4_REG, &stat);
+
+	spin_lock_irqsave(&port->lock, flags);
+	port->suspend_status4 = stat;
+	port->suspend_status_valid = valid;
+	port->suspended = true;
+	spin_unlock_irqrestore(&port->lock, flags);
+}
+
+static void pmi8998_port_resume(struct pmic_typec *tcpm)
+{
+	queue_work(system_freezable_wq, &tcpm->pmic_typec_pmi8998->resume_work);
 }
 
 static bool pmi8998_vbus_detect(struct pmic_typec_pmi8998 *port)
@@ -240,6 +331,9 @@ static int pmi8998_get_cc(struct tcpc_dev *tcpc, enum typec_cc_status *cc1,
 
 	if (port->debouncing_cc)
 		return -EBUSY;
+
+	if (xchg(&port->report_detach, false))
+		return 0;
 
 	ret = pmi8998_read(port, TYPE_C_STATUS_4_REG, &stat);
 	if (ret)
@@ -418,6 +512,7 @@ static int pmi8998_start_toggling(struct tcpc_dev *tcpc,
 	 * state back once the debounce ends, as LG's kernel does at probe.
 	 */
 	port->cc_change_pending = true;
+	port->report_detach = false;
 
 	/* Force the state machine through Disabled so it toggles again */
 	ret = pmi8998_update(port, TYPE_C_INTRPT_ENB_SOFTWARE_CTRL_REG,
@@ -487,6 +582,7 @@ static void pmi8998_port_stop(struct pmic_typec *tcpm)
 	struct pmic_typec_pmi8998 *port = tcpm->pmic_typec_pmi8998;
 
 	disable_irq(port->irq);
+	cancel_work_sync(&port->resume_work);
 	cancel_delayed_work_sync(&port->cc_debounce_dwork);
 }
 
@@ -520,6 +616,7 @@ int qcom_pmic_typec_pmi8998_port_probe(struct platform_device *pdev,
 	mutex_init(&port->vbus_lock);
 	spin_lock_init(&port->lock);
 	INIT_DELAYED_WORK(&port->cc_debounce_dwork, pmi8998_cc_debounce);
+	INIT_WORK(&port->resume_work, pmi8998_resume_work);
 
 	port->irq = platform_get_irq_byname(pdev, "type-c-change");
 	if (port->irq < 0)
@@ -528,6 +625,14 @@ int qcom_pmic_typec_pmi8998_port_probe(struct platform_device *pdev,
 	ret = devm_request_threaded_irq(dev, port->irq, NULL, pmi8998_typec_isr,
 					IRQF_ONESHOT | IRQF_NO_AUTOEN,
 					"type-c-change", port);
+	if (ret)
+		return ret;
+
+	ret = devm_device_init_wakeup(dev);
+	if (ret)
+		return ret;
+
+	ret = devm_pm_set_wake_irq(dev, port->irq);
 	if (ret)
 		return ret;
 
@@ -543,6 +648,8 @@ int qcom_pmic_typec_pmi8998_port_probe(struct platform_device *pdev,
 
 	tcpm->port_start = pmi8998_port_start;
 	tcpm->port_stop = pmi8998_port_stop;
+	tcpm->port_suspend = pmi8998_port_suspend;
+	tcpm->port_resume = pmi8998_port_resume;
 
 	return 0;
 }

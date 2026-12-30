@@ -139,6 +139,7 @@ struct msm_dp_ctrl_private {
 	bool core_clks_on;
 	bool link_clks_on;
 	bool stream_clks_on;
+	bool phy_active;
 };
 
 static inline u32 msm_dp_read_ahb(const struct msm_dp_ctrl_private *ctrl, u32 offset)
@@ -1969,16 +1970,22 @@ static void msm_dp_ctrl_phy_reset(struct msm_dp_ctrl_private *ctrl)
 	msm_dp_write_ahb(ctrl, REG_DP_PHY_CTRL, 0x0);
 }
 
-void msm_dp_ctrl_phy_init(struct msm_dp_ctrl *msm_dp_ctrl)
+int msm_dp_ctrl_phy_init(struct msm_dp_ctrl *msm_dp_ctrl)
 {
 	struct msm_dp_ctrl_private *ctrl;
 	struct phy *phy;
+	int ret = 0;
 
 	ctrl = container_of(msm_dp_ctrl, struct msm_dp_ctrl_private, msm_dp_ctrl);
 	phy = ctrl->phy;
 
 	msm_dp_ctrl_phy_reset(ctrl);
-	phy_init(phy);
+	if (!ctrl->phy_active) {
+		ret = phy_init(phy);
+		if (!ret)
+			ctrl->phy_active = true;
+	}
+	return ret;
 }
 
 void msm_dp_ctrl_phy_exit(struct msm_dp_ctrl *msm_dp_ctrl)
@@ -1990,7 +1997,18 @@ void msm_dp_ctrl_phy_exit(struct msm_dp_ctrl *msm_dp_ctrl)
 	phy = ctrl->phy;
 
 	msm_dp_ctrl_phy_reset(ctrl);
-	phy_exit(phy);
+	if (ctrl->phy_active) {
+		phy_exit(phy);
+		ctrl->phy_active = false;
+	}
+}
+
+bool msm_dp_ctrl_phy_is_active(struct msm_dp_ctrl *msm_dp_ctrl)
+{
+	struct msm_dp_ctrl_private *ctrl;
+
+	ctrl = container_of(msm_dp_ctrl, struct msm_dp_ctrl_private, msm_dp_ctrl);
+	return ctrl->phy_active;
 }
 
 static int msm_dp_ctrl_reinitialize_mainlink(struct msm_dp_ctrl_private *ctrl,
@@ -2039,8 +2057,14 @@ static int msm_dp_ctrl_deinitialize_mainlink(struct msm_dp_ctrl_private *ctrl,
 	phy_power_off(phy);
 
 	/* aux channel down, reinit phy */
-	phy_exit(phy);
-	phy_init(phy);
+	if (ctrl->phy_active) {
+		phy_exit(phy);
+		ctrl->phy_active = false;
+	}
+	if (!phy_init(phy))
+		ctrl->phy_active = true;
+	else
+		return -EIO;
 
 	return 0;
 }
@@ -2448,6 +2472,18 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
 	if (ctrl->link->sink_request & DP_TEST_LINK_PHY_TEST_PATTERN)
 		return rc;
 
+	if (!link_train_max_retries)
+		rc = -ETIMEDOUT;
+
+	if (rc == 0) {
+		u64 link_bw = (u64)ctrl->link->link_params.rate *
+			      ctrl->link->link_params.num_lanes * 8;
+		u64 mode_bw = (u64)pixel_rate * panel->msm_dp_mode.bpp;
+
+		if (mode_bw > link_bw)
+			rc = -E2BIG;
+	}
+
 	if (rc == 0) {  /* link train successfully */
 		/*
 		 * do not stop train pattern here
@@ -2462,7 +2498,8 @@ int msm_dp_ctrl_on_link(struct msm_dp_ctrl *msm_dp_ctrl,
 		msm_dp_ctrl_clear_training_pattern(ctrl, panel, DP_PHY_DPRX);
 
 		msm_dp_ctrl_deinitialize_mainlink(ctrl, panel);
-		rc = -ECONNRESET;
+		if (rc != -E2BIG)
+			rc = -ECONNRESET;
 	}
 
 	return rc;
@@ -2630,8 +2667,10 @@ int msm_dp_ctrl_on_stream(struct msm_dp_ctrl *msm_dp_ctrl, struct msm_dp_panel *
 	msm_dp_write_link(ctrl, REG_DP_STATE_CTRL, DP_STATE_CTRL_SEND_VIDEO);
 
 	ret = msm_dp_ctrl_wait4video_ready(ctrl);
-	if (ret)
+	if (ret) {
+		msm_dp_ctrl_off_pixel_clk(&ctrl->msm_dp_ctrl);
 		return ret;
+	}
 
 	mainlink_ready = msm_dp_ctrl_mainlink_ready(ctrl);
 	drm_dbg_dp(ctrl->drm_dev,
@@ -2649,8 +2688,12 @@ void msm_dp_ctrl_reinit_phy(struct msm_dp_ctrl *msm_dp_ctrl)
 	phy = ctrl->phy;
 
 	/* aux channel down, reinit phy */
-	phy_exit(phy);
-	phy_init(phy);
+	if (ctrl->phy_active) {
+		phy_exit(phy);
+		ctrl->phy_active = false;
+	}
+	if (!phy_init(phy))
+		ctrl->phy_active = true;
 }
 
 void msm_dp_ctrl_off_link(struct msm_dp_ctrl *msm_dp_ctrl,
