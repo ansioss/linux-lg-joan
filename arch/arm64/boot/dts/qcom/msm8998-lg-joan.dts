@@ -4,6 +4,7 @@
  * and the downstream LG msm8998-joan device trees (LineageOS kernel/lge/msm8998).
  *
  * Copyright (c) 2026, Lance <Gero3977@gmail.com>
+ * Copyright (c) 2026, AnsiOSS <ansioss@posteo.de>
  */
 
 /dts-v1/;
@@ -689,7 +690,7 @@
 
 &pmi8998_charger {
 	qcom,usb-icl-ua = <1800000>;
-	qcom,fcc-max-ua = <3300000>;
+	qcom,fcc-max-ua = <2600000>;
 	/* LG CHG_MONITOR steps, see the skin-thermal charge trips */
 	qcom,fcc-thermal-limits-ua = <2600000 1500000 800000 600000>;
 	#cooling-cells = <2>;
@@ -811,11 +812,13 @@
 		vreg_l1a_0p875: l1 {
 			regulator-min-microvolt = <880000>;
 			regulator-max-microvolt = <880000>;
+			regulator-allow-set-load;
 		};
 
 		vreg_l2a_1p2: l2 {
 			regulator-min-microvolt = <1200000>;
 			regulator-max-microvolt = <1200000>;
+			regulator-allow-set-load;
 		};
 
 		vreg_l3a_1p0: l3 {
@@ -829,8 +832,8 @@
 		};
 
 		vreg_l6a_1p8: l6 {
-			regulator-min-microvolt = <1808000>;
-			regulator-max-microvolt = <1808000>;
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
 		};
 
 		vreg_l7a_1p8: l7 {
@@ -861,16 +864,18 @@
 		vreg_l12a_1p8: l12 {
 			regulator-min-microvolt = <1800000>;
 			regulator-max-microvolt = <1800000>;
+			regulator-allow-set-load;
 		};
 
 		vreg_l13a_2p95: l13 {
 			regulator-min-microvolt = <1808000>;
 			regulator-max-microvolt = <2960000>;
+			regulator-allow-set-load;
 		};
 
 		vreg_l14a_1p88: l14 {
-			regulator-min-microvolt = <1880000>;
-			regulator-max-microvolt = <1880000>;
+			regulator-min-microvolt = <1800000>;
+			regulator-max-microvolt = <1800000>;
 		};
 
 		vreg_l15a_1p8: l15 {
@@ -893,9 +898,18 @@
 			regulator-max-microvolt = <2704000>;
 		};
 
+		/*
+		 * LG overrides PM8998 L19 to 3.3 V always-on in
+		 * msm8998-joan-common-sound.dtsi for the audio / ES9218P
+		 * analog rail; without regulator-always-on, late cleanup
+		 * shuts this rail down ~30 s after boot.
+		 * pm8998_pldo steps in 8 mV increments from 1664 mV
+		 * (selector 204 = 3296 mV, selector 205 = 3304 mV).
+		 */
 		vreg_l19a_3p0: l19 {
-			regulator-min-microvolt = <3008000>;
-			regulator-max-microvolt = <3008000>;
+			regulator-min-microvolt = <3296000>;
+			regulator-max-microvolt = <3300000>;
+			regulator-always-on;
 		};
 
 		vreg_l20a_2p95: l20 {
@@ -912,8 +926,8 @@
 		};
 
 		vreg_l22a_2p85: l22 {
-			regulator-min-microvolt = <2864000>;
-			regulator-max-microvolt = <2864000>;
+			regulator-min-microvolt = <2800000>;
+			regulator-max-microvolt = <2800000>;
 		};
 
 		vreg_l23a_3p3: l23 {
@@ -924,6 +938,7 @@
 		vreg_l24a_3p075: l24 {
 			regulator-min-microvolt = <3088000>;
 			regulator-max-microvolt = <3088000>;
+			regulator-allow-set-load;
 		};
 
 		vreg_l25a_3p3: l25 {
@@ -1263,7 +1278,7 @@
 };
 
 &mmcc {
-	clocks = <&rpmcc RPM_SMD_XO_CLK_SRC>,
+	clocks = <&rpmcc RPM_SMD_XO_A_CLK_SRC>,
 		 <&gcc GCC_MMSS_GPLL0_CLK>,
 		 <&mdss_dsi0_phy DSI_PIXEL_PLL_CLK>,
 		 <&mdss_dsi0_phy DSI_BYTE_PLL_CLK>,

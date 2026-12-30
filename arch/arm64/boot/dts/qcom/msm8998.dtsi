@@ -1070,6 +1070,12 @@
 		#address-cells = <2>;
 		#size-cells = <0>;
 
+		/*
+		 * capacity-dmips-mhz: 521 silver against 1024 gold normalises
+		 * cpu_capacity to 419/1024 for the Kryo 280 Silver cluster,
+		 * matching the vendor energy-costs curve (CPU_COST_0 419 vs
+		 * CPU_COST_1 1024) from which opp-microwatt above is derived.
+		 */
 		cpu0: cpu@0 {
 			device_type = "cpu";
 			compatible = "qcom,kryo280";
@@ -1081,8 +1087,9 @@
 			operating-points-v2 = <&cpu0_opp_table>;
 			interconnects = <&gnoc MAS_APSS_PROC &bimc SLV_EBI>;
 			#cooling-cells = <2>;
-			capacity-dmips-mhz = <1024>;
-			cpu-idle-states = <&little_cpu_sleep_0 &little_cpu_sleep_1>;
+			capacity-dmips-mhz = <521>;
+			cpu-idle-states = <&little_cpu_sleep_0 &little_cpu_sleep_1
+					  &system_sleep>;
 			next-level-cache = <&l2_0>;
 			l2_0: l2-cache {
 				compatible = "cache";
@@ -1102,8 +1109,9 @@
 			operating-points-v2 = <&cpu0_opp_table>;
 			interconnects = <&gnoc MAS_APSS_PROC &bimc SLV_EBI>;
 			#cooling-cells = <2>;
-			capacity-dmips-mhz = <1024>;
-			cpu-idle-states = <&little_cpu_sleep_0 &little_cpu_sleep_1>;
+			capacity-dmips-mhz = <521>;
+			cpu-idle-states = <&little_cpu_sleep_0 &little_cpu_sleep_1
+					  &system_sleep>;
 			next-level-cache = <&l2_0>;
 		};
 
@@ -1118,8 +1126,9 @@
 			operating-points-v2 = <&cpu0_opp_table>;
 			interconnects = <&gnoc MAS_APSS_PROC &bimc SLV_EBI>;
 			#cooling-cells = <2>;
-			capacity-dmips-mhz = <1024>;
-			cpu-idle-states = <&little_cpu_sleep_0 &little_cpu_sleep_1>;
+			capacity-dmips-mhz = <521>;
+			cpu-idle-states = <&little_cpu_sleep_0 &little_cpu_sleep_1
+					  &system_sleep>;
 			next-level-cache = <&l2_0>;
 		};
 
@@ -1134,8 +1143,9 @@
 			operating-points-v2 = <&cpu0_opp_table>;
 			interconnects = <&gnoc MAS_APSS_PROC &bimc SLV_EBI>;
 			#cooling-cells = <2>;
-			capacity-dmips-mhz = <1024>;
-			cpu-idle-states = <&little_cpu_sleep_0 &little_cpu_sleep_1>;
+			capacity-dmips-mhz = <521>;
+			cpu-idle-states = <&little_cpu_sleep_0 &little_cpu_sleep_1
+					  &system_sleep>;
 			next-level-cache = <&l2_0>;
 		};
 
@@ -1150,8 +1160,9 @@
 			operating-points-v2 = <&cpu4_opp_table>;
 			interconnects = <&gnoc MAS_APSS_PROC &bimc SLV_EBI>;
 			#cooling-cells = <2>;
-			capacity-dmips-mhz = <1536>;
-			cpu-idle-states = <&big_cpu_sleep_0 &big_cpu_sleep_1>;
+			capacity-dmips-mhz = <1024>;
+			cpu-idle-states = <&big_cpu_sleep_0 &big_cpu_sleep_1
+					  &system_sleep>;
 			next-level-cache = <&l2_1>;
 			l2_1: l2-cache {
 				compatible = "cache";
@@ -1171,8 +1182,9 @@
 			operating-points-v2 = <&cpu4_opp_table>;
 			interconnects = <&gnoc MAS_APSS_PROC &bimc SLV_EBI>;
 			#cooling-cells = <2>;
-			capacity-dmips-mhz = <1536>;
-			cpu-idle-states = <&big_cpu_sleep_0 &big_cpu_sleep_1>;
+			capacity-dmips-mhz = <1024>;
+			cpu-idle-states = <&big_cpu_sleep_0 &big_cpu_sleep_1
+					  &system_sleep>;
 			next-level-cache = <&l2_1>;
 		};
 
@@ -1187,8 +1199,9 @@
 			operating-points-v2 = <&cpu4_opp_table>;
 			interconnects = <&gnoc MAS_APSS_PROC &bimc SLV_EBI>;
 			#cooling-cells = <2>;
-			capacity-dmips-mhz = <1536>;
-			cpu-idle-states = <&big_cpu_sleep_0 &big_cpu_sleep_1>;
+			capacity-dmips-mhz = <1024>;
+			cpu-idle-states = <&big_cpu_sleep_0 &big_cpu_sleep_1
+					  &system_sleep>;
 			next-level-cache = <&l2_1>;
 		};
 
@@ -1203,8 +1216,9 @@
 			operating-points-v2 = <&cpu4_opp_table>;
 			interconnects = <&gnoc MAS_APSS_PROC &bimc SLV_EBI>;
 			#cooling-cells = <2>;
-			capacity-dmips-mhz = <1536>;
-			cpu-idle-states = <&big_cpu_sleep_0 &big_cpu_sleep_1>;
+			capacity-dmips-mhz = <1024>;
+			cpu-idle-states = <&big_cpu_sleep_0 &big_cpu_sleep_1
+					  &system_sleep>;
 			next-level-cache = <&l2_1>;
 		};
 
@@ -1289,6 +1303,23 @@
 				exit-latency-us = <2027>;
 				min-residency-us = <9419>;
 				local-timer-stop;
+			};
+
+			system_sleep: cpu-sleep-system {
+				compatible = "arm,idle-state";
+				idle-state-name = "system-pc";
+				/*
+				 * System PC (E3) + L2 PC (D4) + CPU PC (C3),
+				 * affinity 2. Kept disabled by default because
+				 * XO shutdown stops QTIMER and requires the full
+				 * CCI-SPM/RPM sleep handshake.
+				 */
+				arm,psci-suspend-param = <0x42000343>;
+				entry-latency-us = <5534>;
+				exit-latency-us = <5534>;
+				min-residency-us = <25000>;
+				local-timer-stop;
+				idle-state-disabled-by-default;
 			};
 		};
 	};
@@ -1400,6 +1431,22 @@
 					};
 				};
 			};
+		};
+
+		mpm: interrupt-controller {
+			compatible = "qcom,mpm";
+			qcom,rpm-msg-ram = <&apss_mpm>;
+			interrupts = <GIC_SPI 171 IRQ_TYPE_EDGE_RISING>;
+			mboxes = <&apcs_glb 1>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupt-parent = <&intc>;
+			qcom,mpm-pin-count = <96>;
+			qcom,mpm-pin-map = <2 184>,  /* tsens1 uplow */
+					   <52 243>, /* qmp_usb3 lfps_rxterm */
+					   <79 347>, /* qusb2phy dmse/dpse_hv */
+					   <80 352>, /* sp_rmb sp2soc */
+					   <87 326>; /* spmi periph_irq */
 		};
 	};
 
@@ -1904,7 +1951,7 @@
 			reg = <0x00100000 0xb0000>;
 
 			clock-names = "xo", "sleep_clk";
-			clocks = <&rpmcc RPM_SMD_XO_CLK_SRC>, <&sleep_clk>;
+			clocks = <&rpmcc RPM_SMD_XO_A_CLK_SRC>, <&sleep_clk>;
 
 			/*
 			 * The hypervisor typically configures the memory region where these clocks
@@ -1923,8 +1970,16 @@
 		};
 
 		rpm_msg_ram: sram@778000 {
-			compatible = "qcom,rpm-msg-ram";
+			compatible = "qcom,rpm-msg-ram", "mmio-sram";
 			reg = <0x00778000 0x7000>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges = <0 0x00778000 0x7000>;
+			no-memory-wc;
+
+			apss_mpm: sram@1b8 {
+				reg = <0x1b8 0x48>;
+			};
 		};
 
 		qfprom: qfprom@784000 {
@@ -2366,6 +2421,7 @@
 			#gpio-cells = <2>;
 			interrupt-controller;
 			#interrupt-cells = <2>;
+			wakeup-parent = <&mpm>;
 
 			sdc2_on: sdc2-on-state {
 				clk-pins {
@@ -2974,7 +3030,7 @@
 			#power-domain-cells = <1>;
 			reg = <0x05065000 0x9000>;
 
-			clocks = <&rpmcc RPM_SMD_XO_CLK_SRC>,
+			clocks = <&rpmcc RPM_SMD_XO_A_CLK_SRC>,
 				 <&gcc GCC_GPU_GPLL0_CLK>;
 			clock-names = "xo",
 				      "gpll0";
@@ -3698,7 +3754,7 @@
 			      <0x0800a000 0x3000>;
 			reg-names = "core", "chnls", "obsrvr", "intr", "cnfg";
 			interrupt-names = "periph_irq";
-			interrupts = <GIC_SPI 326 IRQ_TYPE_LEVEL_HIGH>;
+			interrupts-extended = <&mpm 87 IRQ_TYPE_LEVEL_HIGH>;
 			qcom,ee = <0>;
 			qcom,channel = <0>;
 			#address-cells = <2>;
@@ -4394,7 +4450,7 @@
 				      "dplink",
 				      "dpvco",
 				      "gpll0_div";
-			clocks = <&rpmcc RPM_SMD_XO_CLK_SRC>,
+			clocks = <&rpmcc RPM_SMD_XO_A_CLK_SRC>,
 				 <&gcc GCC_MMSS_GPLL0_CLK>,
 				 <&mdss_dsi0_phy DSI_PIXEL_PLL_CLK>,
 				 <&mdss_dsi0_phy DSI_BYTE_PLL_CLK>,
@@ -5421,7 +5477,7 @@
 				    "osm-domain1", "freq-domain1",
 				    "osm-acd0", "osm-acd1", "apcs-common";
 
-			clocks = <&rpmcc RPM_SMD_XO_CLK_SRC>, <&gcc HMSS_GPLL0_CLK_SRC>;
+			clocks = <&rpmcc RPM_SMD_XO_A_CLK_SRC>, <&gcc HMSS_GPLL0_CLK_SRC>;
 			clock-names = "xo", "alternate";
 			/* LUT row 0 runs from hmss_gpll0, which must be 300 MHz */
 			assigned-clocks = <&gcc HMSS_GPLL0_CLK_SRC>;

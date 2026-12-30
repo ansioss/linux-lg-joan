@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * LG V30 (North American unlocked US998, joan) device tree source.
+ *
+ * Copyright (c) 2026, AnsiOSS <ansioss@posteo.de>
+ */
+
+#include "msm8998-lg-joan.dts"
+
+/ {
+	model = "LG V30 (US998)";
+};
+
+&wifi {
+	qcom,calibration-variant = "LG_joan_us998";
+};
