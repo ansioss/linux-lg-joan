@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Copyright (c) 2020, The Linux Foundation. All rights reserved. */
 
+#include <linux/cleanup.h>
 #include <linux/device.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
 #include <linux/math64.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
 #include <linux/of_irq.h>
@@ -47,10 +49,14 @@ struct pmi8998_fg_chip {
 	unsigned int base;
 	struct regmap *regmap;
 	struct notifier_block nb;
+	struct mutex thresh_lock; /* protects charge thresholds and inhibit state */
 
 	struct power_supply *batt_psy;
 	struct power_supply *chg_psy;
 	int status;
+	int charge_start_thresh;
+	int charge_end_thresh;
+	bool thresh_inhibited;
 	struct delayed_work status_changed_work;
 };
 
@@ -158,9 +164,69 @@ static int pmi8998_fg_get_capacity(struct pmi8998_fg_chip *chip, int *val)
 	if (cap[0] != cap[1])
 		cap[0] = cap[0] < cap[1] ? cap[0] : cap[1];
 
+	if (!cap[0]) {
+		*val = 0;
+		return 0;
+	}
+	if (cap[0] == U8_MAX) {
+		*val = 100;
+		return 0;
+	}
+
 	*val = DIV_ROUND_CLOSEST((cap[0] - 1) * 98, 0xff - 2) + 1;
 
 	return 0;
+}
+
+static void pmi8998_fg_enforce_charge_threshold(struct pmi8998_fg_chip *chip)
+{
+	union power_supply_propval prop = {};
+	int soc, want_behaviour;
+
+	if (!chip->chg_psy)
+		return;
+
+	guard(mutex)(&chip->thresh_lock);
+	if (chip->charge_end_thresh >= 100) {
+		if (!chip->thresh_inhibited)
+			return;
+		prop.intval = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+		if (!power_supply_set_property(chip->chg_psy,
+					       POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					       &prop))
+			chip->thresh_inhibited = false;
+		return;
+	}
+
+	if (pmi8998_fg_get_capacity(chip, &soc))
+		return;
+
+	if (soc >= chip->charge_end_thresh)
+		want_behaviour = POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
+	else if (soc <= chip->charge_start_thresh)
+		want_behaviour = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+	else
+		return;
+
+	if (want_behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
+	    !chip->thresh_inhibited)
+		return;
+	if (want_behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE &&
+	    chip->thresh_inhibited) {
+		if (!power_supply_get_property(chip->chg_psy,
+					       POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+					       &prop) &&
+		    prop.intval == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
+			return;
+	}
+
+	prop.intval = want_behaviour;
+	if (!power_supply_set_property(chip->chg_psy,
+				       POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+				       &prop))
+		chip->thresh_inhibited =
+			(want_behaviour ==
+			 POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE);
 }
 
 /**
@@ -308,6 +374,8 @@ static enum power_supply_property pmi8998_fg_props[] = {
 	POWER_SUPPLY_PROP_TEMP_MAX,
 	POWER_SUPPLY_PROP_TEMP_ALERT_MIN,
 	POWER_SUPPLY_PROP_TEMP_ALERT_MAX,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
 };
 
 static int pmi8998_fg_get_property(struct power_supply *psy,
@@ -376,6 +444,14 @@ static int pmi8998_fg_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_TEMP_ALERT_MAX:
 		ret = pmi8998_fg_get_temp_threshold(chip, psp, &val->intval);
 		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		scoped_guard(mutex, &chip->thresh_lock)
+			val->intval = chip->charge_start_thresh;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		scoped_guard(mutex, &chip->thresh_lock)
+			val->intval = chip->charge_end_thresh;
+		break;
 	default:
 		dev_err(chip->dev, "invalid property: %d\n", psp);
 		return -EINVAL;
@@ -384,12 +460,68 @@ static int pmi8998_fg_get_property(struct power_supply *psy,
 	return ret;
 }
 
+static int pmi8998_fg_set_property(struct power_supply *psy,
+				   enum power_supply_property psp,
+				   const union power_supply_propval *val)
+{
+	struct pmi8998_fg_chip *chip = power_supply_get_drvdata(psy);
+
+	if (!chip->chg_psy)
+		return -EOPNOTSUPP;
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		if (val->intval < 20 || val->intval > 99)
+			return -EINVAL;
+		scoped_guard(mutex, &chip->thresh_lock) {
+			if (val->intval >= chip->charge_end_thresh)
+				return -EINVAL;
+			chip->charge_start_thresh = val->intval;
+		}
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		if (val->intval < 40 || val->intval > 100)
+			return -EINVAL;
+		scoped_guard(mutex, &chip->thresh_lock) {
+			chip->charge_end_thresh = val->intval;
+			if (chip->charge_start_thresh >= val->intval)
+				chip->charge_start_thresh = val->intval - 5;
+		}
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	pmi8998_fg_enforce_charge_threshold(chip);
+	power_supply_changed(chip->batt_psy);
+	return 0;
+}
+
+static int pmi8998_fg_property_is_writeable(struct power_supply *psy,
+					    enum power_supply_property psp)
+{
+	struct pmi8998_fg_chip *chip = power_supply_get_drvdata(psy);
+
+	if (!chip->chg_psy)
+		return 0;
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		return 1;
+	default:
+		return 0;
+	}
+}
+
 static const struct power_supply_desc batt_psy_desc = {
 	.name = "qcom-battery",
 	.type = POWER_SUPPLY_TYPE_BATTERY,
 	.properties = pmi8998_fg_props,
 	.num_properties = ARRAY_SIZE(pmi8998_fg_props),
 	.get_property = pmi8998_fg_get_property,
+	.set_property = pmi8998_fg_set_property,
+	.property_is_writeable = pmi8998_fg_property_is_writeable,
 };
 
 /*
@@ -494,6 +626,7 @@ static irqreturn_t pmi8998_fg_handle_soc_delta(int irq, void *data)
 {
 	struct pmi8998_fg_chip *chip = data;
 
+	pmi8998_fg_enforce_charge_threshold(chip);
 	/* Signal change in state of charge */
 	power_supply_changed(chip->batt_psy);
 	dev_dbg(chip->dev, "SOC changed");
@@ -505,6 +638,7 @@ static irqreturn_t pmi8998_fg_handle_msoc_full(int irq, void *data)
 {
 	struct pmi8998_fg_chip *chip = data;
 
+	pmi8998_fg_enforce_charge_threshold(chip);
 	/* Entering or leaving full charge */
 	power_supply_changed(chip->batt_psy);
 	dev_dbg(chip->dev, "msoc-full");
@@ -528,6 +662,7 @@ static int pmi8998_fg_notifier_call(struct notifier_block *nb, unsigned long val
 	int ret;
 
 	if (psy == chip->chg_psy) {
+		pmi8998_fg_enforce_charge_threshold(chip);
 		ret = power_supply_get_property(psy,
 						POWER_SUPPLY_PROP_STATUS, &propval);
 		if (ret)
@@ -556,6 +691,14 @@ static int pmi8998_fg_notifier_call(struct notifier_block *nb, unsigned long val
 	return NOTIFY_OK;
 }
 
+static void pmi8998_fg_stop_notifier(void *data)
+{
+	struct pmi8998_fg_chip *chip = data;
+
+	power_supply_unreg_notifier(&chip->nb);
+	cancel_delayed_work_sync(&chip->status_changed_work);
+}
+
 static int pmi8998_fg_probe(struct platform_device *pdev)
 {
 	struct power_supply_config supply_config = {};
@@ -571,6 +714,9 @@ static int pmi8998_fg_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	chip->dev = &pdev->dev;
+	mutex_init(&chip->thresh_lock);
+	chip->charge_start_thresh = 95;
+	chip->charge_end_thresh = 100;
 
 	chip->regmap = dev_get_regmap(pdev->dev.parent, NULL);
 	if (!chip->regmap) {
@@ -622,6 +768,17 @@ static int pmi8998_fg_probe(struct platform_device *pdev)
 
 	supply_config.drv_data = chip;
 	supply_config.fwnode = dev_fwnode(&pdev->dev);
+
+	/* The status getter can run as soon as the battery is registered. */
+	if (device_property_present(chip->dev, "power-supplies")) {
+		chip->chg_psy = devm_power_supply_get_by_reference(chip->dev,
+								  "power-supplies");
+		if (IS_ERR(chip->chg_psy))
+			return dev_err_probe(chip->dev, PTR_ERR(chip->chg_psy),
+					     "Failed to get charger supply\n");
+		if (!chip->chg_psy)
+			return -EPROBE_DEFER;
+	}
 
 	chip->batt_psy = devm_power_supply_register(chip->dev,
 						    &batt_psy_desc, &supply_config);
@@ -680,15 +837,6 @@ static int pmi8998_fg_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	/* Optional: Get charger power supply for status checking */
-	chip->chg_psy = power_supply_get_by_reference(of_fwnode_handle(chip->dev->of_node),
-						      "power-supplies");
-	if (IS_ERR(chip->chg_psy)) {
-		ret = PTR_ERR(chip->chg_psy);
-		dev_warn(chip->dev, "Failed to get charger supply: %d\n", ret);
-		chip->chg_psy = NULL;
-	}
-
 	if (chip->chg_psy) {
 		INIT_DELAYED_WORK(&chip->status_changed_work,
 				  pmi8998_fg_status_changed_worker);
@@ -700,6 +848,8 @@ static int pmi8998_fg_probe(struct platform_device *pdev)
 				"Failed to register notifier: %d\n", ret);
 			return ret;
 		}
+
+		return devm_add_action_or_reset(chip->dev, pmi8998_fg_stop_notifier, chip);
 	}
 
 	return 0;
