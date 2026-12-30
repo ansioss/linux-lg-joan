@@ -9,6 +9,8 @@
 #include <linux/printk.h>
 #include <linux/delay.h>
 #include <linux/kernel.h>
+#include <linux/spinlock.h>
+#include <linux/wait.h>
 #include <sound/soc.h>
 #include <sound/jack.h>
 #include "wcd-mbhc-v2.h"
@@ -67,6 +69,14 @@ struct wcd_mbhc {
 	u8 current_plug;
 	unsigned int swap_thr;
 	bool is_btn_press;
+	bool sw_irq_enabled;
+	bool hs_ins_irq_enabled;
+	bool hs_rem_irq_enabled;
+	unsigned long detect_micb_en;
+	spinlock_t irq_lock;
+	atomic_t plug_edge;
+	int active_edge_seq;
+	wait_queue_head_t edge_wait;
 	bool in_swch_irq_handler;
 	bool hs_detect_work_stop;
 	bool is_hs_recording;
@@ -366,28 +376,106 @@ static void wcd_mbhc_report_plug_removal(struct wcd_mbhc *mbhc,
 	mbhc->force_linein = false;
 }
 
-static void wcd_mbhc_compute_impedance(struct wcd_mbhc *mbhc)
+static void wcd_mbhc_elec_irq(struct wcd_mbhc *mbhc, bool is_rem, bool enable)
 {
+	unsigned long flags;
+	bool *state = is_rem ? &mbhc->hs_rem_irq_enabled :
+			       &mbhc->hs_ins_irq_enabled;
+	int irq = is_rem ? mbhc->intr_ids->mbhc_hs_rem_intr :
+			   mbhc->intr_ids->mbhc_hs_ins_intr;
+	bool do_change = false;
+
+	spin_lock_irqsave(&mbhc->irq_lock, flags);
+	if (enable && !READ_ONCE(mbhc->sw_irq_enabled))
+		enable = false;
+	if (*state != enable) {
+		*state = enable;
+		do_change = true;
+	}
+	spin_unlock_irqrestore(&mbhc->irq_lock, flags);
+
+	if (!do_change)
+		return;
+	if (enable)
+		enable_irq(irq);
+	else
+		disable_irq_nosync(irq);
+}
+
+static bool wcd_mbhc_compute_impedance(struct wcd_mbhc *mbhc, int edge_seq)
+{
+	int attempt;
+
+	if (atomic_read(&mbhc->plug_edge) != edge_seq ||
+	    READ_ONCE(mbhc->hs_detect_work_stop))
+		return false;
 
 	if (!mbhc->impedance_detect)
-		return;
+		return true;
 
 	if (mbhc->cfg->linein_th != 0) {
 		u8 fsm_en = wcd_mbhc_read_field(mbhc, WCD_MBHC_FSM_EN);
-		/* Set MUX_CTL to AUTO for Z-det */
 
-		wcd_mbhc_write_field(mbhc, WCD_MBHC_FSM_EN, 0);
-		wcd_mbhc_write_field(mbhc, WCD_MBHC_MUX_CTL, MUX_CTL_AUTO);
-		wcd_mbhc_write_field(mbhc, WCD_MBHC_FSM_EN, 1);
-		mbhc->mbhc_cb->compute_impedance(mbhc->component, &mbhc->zl, &mbhc->zr);
-		wcd_mbhc_write_field(mbhc, WCD_MBHC_FSM_EN, fsm_en);
+		/*
+		 * Heavy 3-pole TRS studio plugs (e.g. 80-600 Ohm headphones
+		 * with threaded adapter collars) often trigger L_DET when the
+		 * tip first touches the leaf spring while tip/ring are still
+		 * sliding across the sleeve contact (reading 0 Ohm) or still
+		 * floating. Retry briefly while the jack stays in bypass,
+		 * aborting immediately if a new mechanical edge or stop arrives.
+		 */
+		for (attempt = 0; attempt < 5; attempt++) {
+			if (attempt > 0) {
+				wait_event_timeout(mbhc->edge_wait,
+					atomic_read(&mbhc->plug_edge) != edge_seq ||
+					READ_ONCE(mbhc->hs_detect_work_stop),
+					msecs_to_jiffies(150));
+				if (atomic_read(&mbhc->plug_edge) != edge_seq ||
+				    READ_ONCE(mbhc->hs_detect_work_stop)) {
+					mbhc->zl = mbhc->zr = 0;
+					return false;
+				}
+			}
+
+			/* Set MUX_CTL to AUTO for Z-det */
+			wcd_mbhc_write_field(mbhc, WCD_MBHC_FSM_EN, 0);
+			wcd_mbhc_write_field(mbhc, WCD_MBHC_MUX_CTL,
+					     MUX_CTL_AUTO);
+			wcd_mbhc_write_field(mbhc, WCD_MBHC_FSM_EN, 1);
+			mbhc->mbhc_cb->compute_impedance(mbhc->component,
+							 &mbhc->zl, &mbhc->zr);
+			wcd_mbhc_write_field(mbhc, WCD_MBHC_FSM_EN, fsm_en);
+
+			if (atomic_read(&mbhc->plug_edge) != edge_seq ||
+			    READ_ONCE(mbhc->hs_detect_work_stop)) {
+				mbhc->zl = mbhc->zr = 0;
+				return false;
+			}
+
+			if (mbhc->zl > WCD_MONO_HS_MIN_THR &&
+			    mbhc->zr > WCD_MONO_HS_MIN_THR &&
+			    mbhc->zl < 100000 && mbhc->zr < 100000)
+				break;
+		}
 	}
+
+	return true;
 }
 
 static void wcd_mbhc_report_plug_insertion(struct wcd_mbhc *mbhc,
 					   enum snd_jack_types jack_type)
 {
+	int edge_seq = mbhc->active_edge_seq;
 	bool is_pa_on;
+
+	if (atomic_read(&mbhc->plug_edge) != edge_seq ||
+	    READ_ONCE(mbhc->hs_detect_work_stop))
+		return;
+
+	is_pa_on = wcd_mbhc_read_field(mbhc, WCD_MBHC_HPH_PA_EN);
+	if (!is_pa_on && !wcd_mbhc_compute_impedance(mbhc, edge_seq))
+		return;
+
 	/*
 	 * Report removal of current jack type.
 	 * Headphone to headset shouldn't report headphone
@@ -413,11 +501,7 @@ static void wcd_mbhc_report_plug_insertion(struct wcd_mbhc *mbhc,
 		break;
 	}
 
-
-	is_pa_on = wcd_mbhc_read_field(mbhc, WCD_MBHC_HPH_PA_EN);
-
 	if (!is_pa_on) {
-		wcd_mbhc_compute_impedance(mbhc);
 		if ((mbhc->zl > mbhc->cfg->linein_th) &&
 		    (mbhc->zr > mbhc->cfg->linein_th) &&
 		    (jack_type == SND_JACK_HEADPHONE)) {
@@ -472,12 +556,26 @@ static void wcd_mbhc_report_plug(struct wcd_mbhc *mbhc, int insertion,
 
 }
 
+static void wcd_mbhc_release_detect_micbias(struct wcd_mbhc *mbhc)
+{
+	if (!test_and_clear_bit(0, &mbhc->detect_micb_en))
+		return;
+
+	if (mbhc->mbhc_cb->mbhc_micbias_control)
+		mbhc->mbhc_cb->mbhc_micbias_control(mbhc->component,
+						    MIC_BIAS_2, MICB_DISABLE);
+}
+
 static void wcd_cancel_hs_detect_plug(struct wcd_mbhc *mbhc,
 				      struct work_struct *work)
 {
 	mbhc->hs_detect_work_stop = true;
 	mutex_unlock(&mbhc->lock);
-	cancel_work_sync(work);
+	if (cancel_work_sync(work)) {
+		wcd_mbhc_release_detect_micbias(mbhc);
+		if (mbhc->mbhc_cb->hph_pull_down_ctrl)
+			mbhc->mbhc_cb->hph_pull_down_ctrl(mbhc->component, true);
+	}
 	mutex_lock(&mbhc->lock);
 }
 
@@ -498,7 +596,7 @@ static void wcd_mbhc_elec_hs_report_unplug(struct wcd_mbhc *mbhc)
 	 * Disable HPHL trigger and MIC Schmitt triggers.
 	 * Setup for insertion detection.
 	 */
-	disable_irq_nosync(mbhc->intr_ids->mbhc_hs_rem_intr);
+	wcd_mbhc_elec_irq(mbhc, true, false);
 	wcd_mbhc_curr_micbias_control(mbhc, WCD_MBHC_EN_NONE);
 	/* Disable HW FSM */
 	wcd_mbhc_write_field(mbhc, WCD_MBHC_FSM_EN, 0);
@@ -506,7 +604,7 @@ static void wcd_mbhc_elec_hs_report_unplug(struct wcd_mbhc *mbhc)
 
 	/* Set the detection type appropriately */
 	wcd_mbhc_write_field(mbhc, WCD_MBHC_ELECT_DETECTION_TYPE, 1);
-	enable_irq(mbhc->intr_ids->mbhc_hs_ins_intr);
+	wcd_mbhc_elec_irq(mbhc, false, true);
 }
 
 static void wcd_mbhc_find_plug_and_report(struct wcd_mbhc *mbhc,
@@ -561,8 +659,10 @@ static void wcd_mbhc_adc_detect_plug_type(struct wcd_mbhc *mbhc)
 	wcd_mbhc_write_field(mbhc, WCD_MBHC_DETECTION_DONE, 0);
 
 	if (mbhc->mbhc_cb->mbhc_micbias_control) {
-		mbhc->mbhc_cb->mbhc_micbias_control(component, MIC_BIAS_2,
-						    MICB_ENABLE);
+		if (!test_and_set_bit(0, &mbhc->detect_micb_en))
+			mbhc->mbhc_cb->mbhc_micbias_control(component,
+							    MIC_BIAS_2,
+							    MICB_ENABLE);
 		wcd_schedule_hs_detect_plug(mbhc, &mbhc->correct_plug_swch);
 	}
 }
@@ -575,10 +675,15 @@ static void mbhc_plug_detect_fn(struct work_struct *work)
 	bool detection_type;
 
 	mutex_lock(&mbhc->lock);
+	if (!READ_ONCE(mbhc->sw_irq_enabled)) {
+		mutex_unlock(&mbhc->lock);
+		return;
+	}
 
 	mbhc->in_swch_irq_handler = true;
 
 	wcd_mbhc_cancel_pending_work(mbhc);
+	mbhc->active_edge_seq = atomic_read(&mbhc->plug_edge);
 
 	detection_type = wcd_mbhc_read_field(mbhc, WCD_MBHC_MECH_DETECTION_TYPE);
 
@@ -626,8 +731,8 @@ static void mbhc_plug_detect_fn(struct work_struct *work)
 				mbhc->current_plug);
 			goto exit;
 		}
-		disable_irq_nosync(mbhc->intr_ids->mbhc_hs_rem_intr);
-		disable_irq_nosync(mbhc->intr_ids->mbhc_hs_ins_intr);
+		wcd_mbhc_elec_irq(mbhc, true, false);
+		wcd_mbhc_elec_irq(mbhc, false, false);
 		wcd_mbhc_write_field(mbhc, WCD_MBHC_ELECT_DETECTION_TYPE, 1);
 		wcd_mbhc_write_field(mbhc, WCD_MBHC_ELECT_SCHMT_ISRC, 0);
 		wcd_mbhc_report_plug(mbhc, 0, jack_type);
@@ -642,8 +747,11 @@ static irqreturn_t wcd_mbhc_mech_plug_detect_irq(int irq, void *data)
 {
 	struct wcd_mbhc *mbhc = data;
 
-	if (!mbhc->cfg->typec_analog_mux)
+	if (READ_ONCE(mbhc->sw_irq_enabled) && !mbhc->cfg->typec_analog_mux) {
+		atomic_inc(&mbhc->plug_edge);
+		wake_up_all(&mbhc->edge_wait);
 		schedule_work(&mbhc->mbhc_plug_detect_work);
+	}
 
 	return IRQ_HANDLED;
 }
@@ -866,11 +974,14 @@ static int wcd_mbhc_initialise(struct wcd_mbhc *mbhc)
 		mbhc->mbhc_cb->mbhc_gnd_det_ctrl(component, true);
 	wcd_mbhc_write_field(mbhc, WCD_MBHC_HS_L_DET_PULL_UP_COMP_CTRL, 1);
 
-	/* Plug detect is triggered manually if analog goes through USBCC */
-	if (mbhc->cfg->typec_analog_mux)
-		wcd_mbhc_write_field(mbhc, WCD_MBHC_L_DET_EN, 0);
-	else
-		wcd_mbhc_write_field(mbhc, WCD_MBHC_L_DET_EN, 1);
+	/*
+	 * Disarm L_DET and reset insertion polarity while configuring bias,
+	 * clocks, and thresholds; arming L_DET last lets the 96 ms hardware
+	 * debounce generate a clean rising edge if a plug is already inserted
+	 * at cold boot or across soundcard rebind.
+	 */
+	wcd_mbhc_write_field(mbhc, WCD_MBHC_L_DET_EN, 0);
+	wcd_mbhc_write_field(mbhc, WCD_MBHC_MECH_DETECTION_TYPE, 1);
 
 	if (mbhc->cfg->typec_analog_mux)
 		/* Insertion debounce set to 48ms */
@@ -893,6 +1004,10 @@ static int wcd_mbhc_initialise(struct wcd_mbhc *mbhc)
 	wcd_program_hs_vref(mbhc);
 
 	wcd_program_btn_threshold(mbhc, false);
+
+	/* Arm mechanical plug detection once bias and debounce clocks run */
+	if (!mbhc->cfg->typec_analog_mux)
+		wcd_mbhc_write_field(mbhc, WCD_MBHC_L_DET_EN, 1);
 
 	mutex_unlock(&mbhc->lock);
 
@@ -1236,13 +1351,16 @@ static void wcd_correct_swch_plug(struct work_struct *work)
 				    "pm_runtime_get_sync failed in %s, ret %d\n",
 				    __func__, ret);
 		pm_runtime_put_noidle(component->dev);
+		wcd_mbhc_release_detect_micbias(mbhc);
+		if (mbhc->mbhc_cb->hph_pull_down_ctrl)
+			mbhc->mbhc_cb->hph_pull_down_ctrl(component, true);
 		return;
 	}
 	micbias_mv = wcd_mbhc_get_micbias(mbhc);
 	hs_threshold = wcd_mbhc_adc_get_hs_thres(mbhc);
 
 	/* Mask ADC COMPLETE interrupt */
-	disable_irq_nosync(mbhc->intr_ids->mbhc_hs_ins_intr);
+	wcd_mbhc_elec_irq(mbhc, false, false);
 
 	/* Check for cross connection */
 	do {
@@ -1287,10 +1405,8 @@ correct_plug_type:
 	timeout = jiffies + msecs_to_jiffies(HS_DETECT_PLUG_TIME_MS);
 
 	while (!time_after(jiffies, timeout)) {
-		if (mbhc->hs_detect_work_stop) {
-			wcd_micbias_disable(mbhc);
+		if (mbhc->hs_detect_work_stop)
 			goto exit;
-		}
 
 		msleep(180);
 		/*
@@ -1368,22 +1484,25 @@ correct_plug_type:
 		wcd_mbhc_adc_update_fsm_source(mbhc, plug_type);
 
 exit:
-	if (mbhc->mbhc_cb->mbhc_micbias_control/* &&  !mbhc->micbias_enable*/)
-		mbhc->mbhc_cb->mbhc_micbias_control(component, MIC_BIAS_2, MICB_DISABLE);
-
 	/*
-	 * If plug type is corrected from special headset to headphone,
-	 * clear the micbias enable flag, set micbias back to 1.8V and
-	 * disable micbias.
+	 * Release the MIC_BIAS_2 reference acquired in
+	 * wcd_mbhc_adc_detect_plug_type() exactly once, and reset any elevated
+	 * special-headset micbias back to 1.8V on headphone or early abort.
 	 */
-	if (plug_type == MBHC_PLUG_TYPE_HEADPHONE) {
-		wcd_micbias_disable(mbhc);
+	if (plug_type == MBHC_PLUG_TYPE_HEADPHONE ||
+	    READ_ONCE(mbhc->hs_detect_work_stop)) {
+		if (test_and_clear_bit(0, &mbhc->detect_micb_en))
+			wcd_micbias_disable(mbhc);
 		/*
 		 * Enable ADC COMPLETE interrupt for HEADPHONE.
 		 * Btn release may happen after the correct work, ADC COMPLETE
 		 * interrupt needs to be captured to correct plug type.
 		 */
-		enable_irq(mbhc->intr_ids->mbhc_hs_ins_intr);
+		if (plug_type == MBHC_PLUG_TYPE_HEADPHONE &&
+		    !READ_ONCE(mbhc->hs_detect_work_stop))
+			wcd_mbhc_elec_irq(mbhc, false, true);
+	} else {
+		wcd_mbhc_release_detect_micbias(mbhc);
 	}
 
 	if (mbhc->mbhc_cb->hph_pull_down_ctrl)
@@ -1468,7 +1587,7 @@ static irqreturn_t wcd_mbhc_adc_hs_ins_irq(int irq, void *data)
 	 * headset not headphone.
 	 */
 	if (mbhc->current_plug == MBHC_PLUG_TYPE_HEADPHONE) {
-		disable_irq_nosync(mbhc->intr_ids->mbhc_hs_ins_intr);
+		wcd_mbhc_elec_irq(mbhc, false, false);
 		wcd_mbhc_write_field(mbhc, WCD_MBHC_DETECTION_DONE, 1);
 		wcd_mbhc_find_plug_and_report(mbhc, MBHC_PLUG_TYPE_HEADSET);
 		return IRQ_HANDLED;
@@ -1504,22 +1623,71 @@ EXPORT_SYMBOL(wcd_mbhc_get_hph_type);
 int wcd_mbhc_start(struct wcd_mbhc *mbhc, struct wcd_mbhc_config *cfg,
 		   struct snd_soc_jack *jack)
 {
+	int ret;
+
 	if (!mbhc || !cfg || !jack)
 		return -EINVAL;
 
 	mbhc->cfg = cfg;
 	mbhc->jack = jack;
+	WRITE_ONCE(mbhc->hs_detect_work_stop, false);
 
-	return wcd_mbhc_initialise(mbhc);
+	ret = wcd_mbhc_initialise(mbhc);
+	if (ret) {
+		mbhc->jack = NULL;
+		return ret;
+	}
+
+	if (!mbhc->sw_irq_enabled) {
+		WRITE_ONCE(mbhc->sw_irq_enabled, true);
+		enable_irq(mbhc->intr_ids->mbhc_btn_press_intr);
+		enable_irq(mbhc->intr_ids->mbhc_btn_release_intr);
+		enable_irq(mbhc->intr_ids->mbhc_sw_intr);
+	}
+
+	return 0;
 }
 EXPORT_SYMBOL(wcd_mbhc_start);
 
 void wcd_mbhc_stop(struct wcd_mbhc *mbhc)
 {
+	if (READ_ONCE(mbhc->sw_irq_enabled)) {
+		WRITE_ONCE(mbhc->sw_irq_enabled, false);
+		WRITE_ONCE(mbhc->hs_detect_work_stop, true);
+		atomic_inc(&mbhc->plug_edge);
+		wake_up_all(&mbhc->edge_wait);
+		disable_irq(mbhc->intr_ids->mbhc_sw_intr);
+		disable_irq(mbhc->intr_ids->mbhc_btn_press_intr);
+		disable_irq(mbhc->intr_ids->mbhc_btn_release_intr);
+	}
+	wcd_mbhc_elec_irq(mbhc, false, false);
+	wcd_mbhc_elec_irq(mbhc, true, false);
+	synchronize_irq(mbhc->intr_ids->mbhc_hs_ins_intr);
+	synchronize_irq(mbhc->intr_ids->mbhc_hs_rem_intr);
+
+	WRITE_ONCE(mbhc->hs_detect_work_stop, true);
+	wake_up_all(&mbhc->edge_wait);
+	cancel_work_sync(&mbhc->mbhc_plug_detect_work);
+	WRITE_ONCE(mbhc->hs_detect_work_stop, true);
+	wake_up_all(&mbhc->edge_wait);
+	if (cancel_work_sync(&mbhc->correct_plug_swch))
+		wcd_mbhc_release_detect_micbias(mbhc);
+	wcd_mbhc_release_detect_micbias(mbhc);
+	cancel_delayed_work_sync(&mbhc->mbhc_btn_dwork);
+
+	mutex_lock(&mbhc->lock);
+	mbhc->buttons_pressed = 0;
+	mbhc->is_btn_press = false;
+	mbhc->in_swch_irq_handler = false;
+	mbhc->force_linein = false;
+	mbhc->extn_cable_hph_rem = false;
 	mbhc->current_plug = MBHC_PLUG_TYPE_NONE;
 	mbhc->hph_status = 0;
-	disable_irq_nosync(mbhc->intr_ids->hph_left_ocp);
-	disable_irq_nosync(mbhc->intr_ids->hph_right_ocp);
+	mbhc->hph_type = WCD_MBHC_HPH_NONE;
+	mbhc->zl = 0;
+	mbhc->zr = 0;
+	mbhc->jack = NULL;
+	mutex_unlock(&mbhc->lock);
 }
 EXPORT_SYMBOL(wcd_mbhc_stop);
 
@@ -1603,48 +1771,52 @@ struct wcd_mbhc *wcd_mbhc_init(struct snd_soc_component *component,
 	INIT_DELAYED_WORK(&mbhc->mbhc_btn_dwork, wcd_btn_long_press_fn);
 
 	mutex_init(&mbhc->lock);
+	spin_lock_init(&mbhc->irq_lock);
+	atomic_set(&mbhc->plug_edge, 0);
+	init_waitqueue_head(&mbhc->edge_wait);
 
 	INIT_WORK(&mbhc->correct_plug_swch, wcd_correct_swch_plug);
 	INIT_WORK(&mbhc->mbhc_plug_detect_work, mbhc_plug_detect_fn);
 
 	ret = request_threaded_irq(mbhc->intr_ids->mbhc_sw_intr, NULL,
 					wcd_mbhc_mech_plug_detect_irq,
-					IRQF_ONESHOT | IRQF_TRIGGER_RISING,
+					IRQF_ONESHOT | IRQF_TRIGGER_RISING |
+					IRQF_NO_AUTOEN,
 					"mbhc sw intr", mbhc);
 	if (ret)
 		goto err_free_mbhc;
 
 	ret = request_threaded_irq(mbhc->intr_ids->mbhc_btn_press_intr, NULL,
 					wcd_mbhc_btn_press_handler,
-					IRQF_ONESHOT | IRQF_TRIGGER_RISING,
+					IRQF_ONESHOT | IRQF_TRIGGER_RISING |
+					IRQF_NO_AUTOEN,
 					"Button Press detect", mbhc);
 	if (ret)
 		goto err_free_sw_intr;
 
 	ret = request_threaded_irq(mbhc->intr_ids->mbhc_btn_release_intr, NULL,
 					wcd_mbhc_btn_release_handler,
-					IRQF_ONESHOT | IRQF_TRIGGER_RISING,
+					IRQF_ONESHOT | IRQF_TRIGGER_RISING |
+					IRQF_NO_AUTOEN,
 					"Button Release detect", mbhc);
 	if (ret)
 		goto err_free_btn_press_intr;
 
 	ret = request_threaded_irq(mbhc->intr_ids->mbhc_hs_ins_intr, NULL,
 					wcd_mbhc_adc_hs_ins_irq,
-					IRQF_ONESHOT | IRQF_TRIGGER_RISING,
+					IRQF_ONESHOT | IRQF_TRIGGER_RISING |
+					IRQF_NO_AUTOEN,
 					"Elect Insert", mbhc);
 	if (ret)
 		goto err_free_btn_release_intr;
 
-	disable_irq_nosync(mbhc->intr_ids->mbhc_hs_ins_intr);
-
 	ret = request_threaded_irq(mbhc->intr_ids->mbhc_hs_rem_intr, NULL,
 					wcd_mbhc_adc_hs_rem_irq,
-					IRQF_ONESHOT | IRQF_TRIGGER_RISING,
+					IRQF_ONESHOT | IRQF_TRIGGER_RISING |
+					IRQF_NO_AUTOEN,
 					"Elect Remove", mbhc);
 	if (ret)
 		goto err_free_hs_ins_intr;
-
-	disable_irq_nosync(mbhc->intr_ids->mbhc_hs_rem_intr);
 
 	ret = request_threaded_irq(mbhc->intr_ids->hph_left_ocp, NULL,
 					wcd_mbhc_hphl_ocp_irq,
@@ -1685,6 +1857,8 @@ EXPORT_SYMBOL(wcd_mbhc_init);
 
 void wcd_mbhc_deinit(struct wcd_mbhc *mbhc)
 {
+	disable_work_sync(&mbhc->mbhc_plug_detect_work);
+	disable_work_sync(&mbhc->correct_plug_swch);
 	free_irq(mbhc->intr_ids->hph_right_ocp, mbhc);
 	free_irq(mbhc->intr_ids->hph_left_ocp, mbhc);
 	free_irq(mbhc->intr_ids->mbhc_hs_rem_intr, mbhc);
@@ -1693,10 +1867,7 @@ void wcd_mbhc_deinit(struct wcd_mbhc *mbhc)
 	free_irq(mbhc->intr_ids->mbhc_btn_press_intr, mbhc);
 	free_irq(mbhc->intr_ids->mbhc_sw_intr, mbhc);
 
-	mutex_lock(&mbhc->lock);
-	wcd_cancel_hs_detect_plug(mbhc,	&mbhc->correct_plug_swch);
-	cancel_work_sync(&mbhc->mbhc_plug_detect_work);
-	mutex_unlock(&mbhc->lock);
+	cancel_delayed_work_sync(&mbhc->mbhc_btn_dwork);
 
 	kfree(mbhc);
 }

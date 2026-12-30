@@ -2645,8 +2645,8 @@ ramp_down:
 	i = 0;
 
 	while (x1) {
-		regmap_read(wcd934x->regmap, WCD934X_ANA_MBHC_RESULT_1, &val);
-		regmap_read(wcd934x->regmap, WCD934X_ANA_MBHC_RESULT_2, &val1);
+		regmap_read(wcd934x->regmap, WCD934X_ANA_MBHC_RESULT_2, &val);
+		regmap_read(wcd934x->regmap, WCD934X_ANA_MBHC_RESULT_1, &val1);
 		val = val << 0x08;
 		val |= val1;
 		x1 = WCD934X_MBHC_GET_X1(val);
@@ -2847,9 +2847,11 @@ right_ch_impedance:
 	snd_soc_component_write_field(component, WCD934X_HPH_PA_CTL2,
 				      WCD934X_HPHPA_GND_R_MASK, 1);
 	if (*zl < (WCD934X_ZDET_VAL_32/1000))
-		wcd934x_mbhc_zdet_ramp(component, &zdet_param[0], &z1Ls, NULL, d1);
+		wcd934x_mbhc_zdet_ramp(component, &zdet_param[0], &z1Ls, NULL,
+				       d1_a[0]);
 	else
-		wcd934x_mbhc_zdet_ramp(component, &zdet_param[1], &z1Ls, NULL, d1);
+		wcd934x_mbhc_zdet_ramp(component, &zdet_param[1], &z1Ls, NULL,
+				       d1_a[1]);
 	snd_soc_component_write_field(component, WCD934X_HPH_PA_CTL2,
 				      WCD934X_HPHPA_GND_R_MASK, 0);
 	snd_soc_component_write_field(component, WCD934X_HPH_R_ATEST,
@@ -3008,7 +3010,13 @@ static void wcd934x_mbhc_deinit(struct snd_soc_component *component)
 	if (!wcd->mbhc)
 		return;
 
+	if (wcd->mbhc_started) {
+		wcd_mbhc_stop(wcd->mbhc);
+		wcd->mbhc_started = false;
+	}
+
 	wcd_mbhc_deinit(wcd->mbhc);
+	wcd->mbhc = NULL;
 }
 
 static int wcd934x_comp_probe(struct snd_soc_component *component)
@@ -5802,12 +5810,16 @@ static int wcd934x_codec_set_jack(struct snd_soc_component *comp,
 	if (!wcd->mbhc)
 		return -ENOTSUPP;
 
-	if (jack && !wcd->mbhc_started) {
-		ret = wcd_mbhc_start(wcd->mbhc, &wcd->mbhc_cfg, jack);
-		wcd->mbhc_started = true;
-	} else if (wcd->mbhc_started) {
-		wcd_mbhc_stop(wcd->mbhc);
+	if (!jack) {
+		if (wcd->mbhc_started)
+			wcd_mbhc_stop(wcd->mbhc);
 		wcd->mbhc_started = false;
+		return 0;
+	}
+
+	if (!wcd->mbhc_started) {
+		ret = wcd_mbhc_start(wcd->mbhc, &wcd->mbhc_cfg, jack);
+		wcd->mbhc_started = !ret;
 	}
 
 	return ret;
@@ -5839,6 +5851,11 @@ static int wcd934x_codec_parse_data(struct wcd934x_codec *wcd)
 	struct device *dev = &wcd->sdev->dev;
 	struct wcd_mbhc_config *cfg = &wcd->mbhc_cfg;
 	struct device_node *ifc_dev_np;
+	int ret;
+
+	ret = wcd_dt_parse_micbias_info(&wcd->common);
+	if (ret)
+		return ret;
 
 	ifc_dev_np = of_parse_phandle(dev->of_node, "slim-ifc-dev", 0);
 	if (!ifc_dev_np)
