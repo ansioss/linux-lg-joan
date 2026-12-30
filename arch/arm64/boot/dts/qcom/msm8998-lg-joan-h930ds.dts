@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: BSD-3-Clause
+/*
+ * LG V30+ / Dual-SIM (International H930DS, joan) device tree source.
+ *
+ * Copyright (c) 2026, AnsiOSS <ansioss@posteo.de>
+ */
+
+#include "msm8998-lg-joan.dts"
+
+/ {
+	model = "LG V30+ / Dual-SIM (H930DS)";
+};
+
+&wifi {
+	qcom,calibration-variant = "LG_joan_h930";
+};

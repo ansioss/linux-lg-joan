@@ -155,6 +155,7 @@ dtb-$(CONFIG_ARCH_QCOM)	+= msm8998-hp-envy-x2.dtb
 dtb-$(CONFIG_ARCH_QCOM)	+= msm8998-lenovo-miix-630.dtb
 dtb-$(CONFIG_ARCH_QCOM)	+= msm8998-lg-joan.dtb
 dtb-$(CONFIG_ARCH_QCOM)	+= msm8998-lg-joan-h930.dtb
+dtb-$(CONFIG_ARCH_QCOM)	+= msm8998-lg-joan-h930ds.dtb
 dtb-$(CONFIG_ARCH_QCOM)	+= msm8998-lg-joan-h932.dtb
 dtb-$(CONFIG_ARCH_QCOM)	+= msm8998-lg-joan-us998.dtb
 dtb-$(CONFIG_ARCH_QCOM)	+= msm8998-mtp.dtb

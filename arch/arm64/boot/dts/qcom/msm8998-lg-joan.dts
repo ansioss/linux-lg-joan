@@ -628,15 +628,14 @@
 		op-sink-microwatt = <15000000>;
 
 		/*
-		 * DFP_D, DP signalling, receptacle, pins C/D/E. The PHY
-		 * carries USB3 or DP, so every pin assignment parks USB3;
-		 * with D the DP link uses two lanes and USB falls back to
-		 * the USB 2.0 pair, as on LG's kernel.
+		 * DFP_D, DP signalling, receptacle, pins C and D (0x0c46).
+		 * Exclude pin E (0x1000), which swaps SBU polarity
+		 * independently of CC orientation beyond joan's 2-GPIO SBU mux.
 		 */
 		altmodes {
 			displayport {
 				svid = /bits/ 16 <0xff01>;
-				vdo = <0x1c46>;
+				vdo = <0x0c46>;
 			};
 		};
 
@@ -689,6 +688,13 @@
 };
 
 &pmi8998_charger {
+	interrupts = <0x2 0x13 0x4 IRQ_TYPE_EDGE_BOTH>,
+		     <0x2 0x12 0x2 IRQ_TYPE_EDGE_BOTH>,
+		     <0x2 0x16 0x1 IRQ_TYPE_EDGE_RISING>,
+		     <0x2 0x13 0x6 IRQ_TYPE_EDGE_RISING>,
+		     <0x2 0x14 0x4 IRQ_TYPE_EDGE_BOTH>;
+	interrupt-names = "usb-plugin", "bat-ov", "wdog-bark",
+			  "usbin-icl-change", "dc-plugin";
 	qcom,usb-icl-ua = <1800000>;
 	qcom,fcc-max-ua = <2600000>;
 	/* LG CHG_MONITOR steps, see the skin-thermal charge trips */
@@ -696,6 +702,13 @@
 	#cooling-cells = <2>;
 	monitored-battery = <&battery>;
 	status = "okay";
+};
+
+/* SW43402 P-OLED uses dedicated GPIO rails; PMI8998 LAB/IBB are unconnected. */
+&pmi8998_lsid1 {
+	labibb {
+		status = "disabled";
+	};
 };
 
 &pmi8998_fg {
@@ -1197,6 +1210,13 @@
 		drive-strength = <2>;
 		bias-disable;
 	};
+
+	wlc_int_default: wlc-int-default-state {
+		pins = "gpio24";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-pull-up;
+	};
 };
 
 &ufshc {
@@ -1304,6 +1324,7 @@
 		port@1 {
 			mdss_dp_out: endpoint {
 				data-lanes = <2 3 1 0>;
+				link-frequencies = /bits/ 64 <1620000000 2700000000 5400000000>;
 				remote-endpoint = <&usb3phy_dp_in>;
 			};
 		};
@@ -1528,6 +1549,19 @@
  */
 &blsp1_i2c1 {
 	status = "okay";
+
+	/* IDT P9223 Qi wireless power receiver -> PMI8998 DCIN */
+	wireless-charger@61 {
+		compatible = "idt,p9223";
+		reg = <0x61>;
+		disable-gpios = <&pmi8998_gpios 9 GPIO_ACTIVE_HIGH>;
+		interrupt-gpios = <&tlmm 24 GPIO_ACTIVE_HIGH>;
+		pinctrl-0 = <&wlc_int_default>;
+		pinctrl-names = "default";
+		power-supplies = <&pmi8998_fg>;
+		charger-supply = <&pmi8998_charger>;
+		wakeup-source;
+	};
 
 	es9218p: headphone-dac@48 {
 		compatible = "ess,es9218p";
@@ -1986,6 +2020,10 @@
 	firmware-name = "qcom/msm8998/joan/mba.mbn",
 			"qcom/msm8998/joan/modem.mdt";
 	status = "okay";
+
+	glink-edge {
+		wakeup-source;
+	};
 };
 
 /*
@@ -2698,6 +2736,158 @@
 				map0 {
 					trip = <&mem_alert1>;
 					cooling-device = <&cpu4 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+};
+
+/* Board VADC thermistors and PMI8998 RRADC temperature sensors (read-only telemetry) */
+/ {
+	xo_therm_sensor: thermal-sensor-xo-therm {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pm8998_adc ADC5_XO_THERM_100K_PU>;
+		io-channel-names = "sensor-channel";
+	};
+
+	pa_therm0_sensor: thermal-sensor-pa-therm0 {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pm8998_adc ADC5_AMUX_THM3_100K_PU>;
+		io-channel-names = "sensor-channel";
+	};
+
+	pa_therm1_sensor: thermal-sensor-pa-therm1 {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pm8998_adc ADC5_AMUX_THM4_100K_PU>;
+		io-channel-names = "sensor-channel";
+	};
+
+	bd_therm_2_sensor: thermal-sensor-bd-therm-2 {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pm8998_adc ADC5_AMUX_THM5_100K_PU>;
+		io-channel-names = "sensor-channel";
+	};
+
+	pmi8998_skin_sensor: thermal-sensor-pmi8998-skin {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pmi8998_rradc 2>;
+		io-channel-names = "sensor-channel";
+	};
+
+	pmi8998_die_sensor: thermal-sensor-pmi8998-die {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pmi8998_rradc 7>;
+		io-channel-names = "sensor-channel";
+	};
+
+	pmi8998_chg_sensor: thermal-sensor-pmi8998-chg {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pmi8998_rradc 8>;
+		io-channel-names = "sensor-channel";
+	};
+
+	thermal-zones {
+		xo-therm {
+			polling-delay-passive = <0>;
+			polling-delay = <0>;
+			thermal-sensors = <&xo_therm_sensor>;
+
+			trips {
+				xo_therm_hot: trip-point0 {
+					temperature = <90000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+			};
+		};
+
+		pa-therm0 {
+			polling-delay-passive = <0>;
+			polling-delay = <0>;
+			thermal-sensors = <&pa_therm0_sensor>;
+
+			trips {
+				pa_therm0_hot: trip-point0 {
+					temperature = <90000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+			};
+		};
+
+		pa-therm1 {
+			polling-delay-passive = <0>;
+			polling-delay = <0>;
+			thermal-sensors = <&pa_therm1_sensor>;
+
+			trips {
+				pa_therm1_hot: trip-point0 {
+					temperature = <90000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+			};
+		};
+
+		bd-therm-2 {
+			polling-delay-passive = <0>;
+			polling-delay = <0>;
+			thermal-sensors = <&bd_therm_2_sensor>;
+
+			trips {
+				bd_therm_2_hot: trip-point0 {
+					temperature = <90000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+			};
+		};
+
+		pmi8998-skin {
+			polling-delay-passive = <0>;
+			polling-delay = <0>;
+			thermal-sensors = <&pmi8998_skin_sensor>;
+
+			trips {
+				pmi8998_skin_hot: trip-point0 {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+			};
+		};
+
+		pmi8998-die {
+			polling-delay-passive = <0>;
+			polling-delay = <0>;
+			thermal-sensors = <&pmi8998_die_sensor>;
+
+			trips {
+				pmi8998_die_hot: trip-point0 {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "hot";
+				};
+			};
+		};
+
+		pmi8998-chg {
+			polling-delay-passive = <0>;
+			polling-delay = <0>;
+			thermal-sensors = <&pmi8998_chg_sensor>;
+
+			trips {
+				pmi8998_chg_hot: trip-point0 {
+					temperature = <105000>;
+					hysteresis = <2000>;
+					type = "hot";
 				};
 			};
 		};
