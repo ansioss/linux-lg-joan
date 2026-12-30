@@ -7,6 +7,7 @@
 #include <linux/err.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <sound/soc.h>
@@ -68,6 +69,7 @@ struct q6asm_dai_rtd {
 	struct audio_client *audio_client;
 	uint32_t next_track_stream_id;
 	bool next_track;
+	bool next_track_opened;
 	uint32_t stream_id;
 	uint16_t session_id;
 	enum stream_state state;
@@ -226,25 +228,30 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 	}
 
 	prtd->pcm_count = snd_pcm_lib_period_bytes(substream);
+	prtd->queue_ptr = 0;
 	/* rate and channels are sent to audio driver */
 	if (prtd->state == Q6ASM_STREAM_RUNNING) {
+		int unmap_rc;
+
 		/* clear the previous setup if any  */
 		ret = q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_CLOSE);
-		if (ret < 0) {
+		if (ret < 0)
 			dev_err(dev, "Failed to close q6asm stream %d\n", prtd->stream_id);
-			return ret;
-		}
 
-		ret = q6asm_unmap_memory_regions(substream->stream, prtd->audio_client);
-		if (ret < 0) {
+		unmap_rc = q6asm_unmap_memory_regions(substream->stream,
+						      prtd->audio_client);
+		if (unmap_rc < 0) {
 			dev_err(dev, "Failed to unmap memory regions for q6asm stream %d\n",
 				prtd->stream_id);
-			return ret;
+			if (!ret)
+				ret = unmap_rc;
 		}
 
 		q6routing_stream_close(soc_prtd->dai_link->id,
 					 substream->stream);
 		prtd->state = Q6ASM_STREAM_STOPPED;
+		if (ret < 0)
+			return ret;
 	}
 
 	ret = q6asm_map_memory_regions(substream->stream, prtd->audio_client,
@@ -293,18 +300,27 @@ static int q6asm_dai_prepare(struct snd_soc_component *component,
 							   runtime->channels,
 							   prtd->bits_per_sample);
 
-		/* Queue the buffers */
-		for (i = 0; i < runtime->periods; i++)
-			q6asm_read(prtd->audio_client, prtd->stream_id);
-
+		if (!ret) {
+			/* Queue the buffers */
+			for (i = 0; i < runtime->periods; i++) {
+				ret = q6asm_read(prtd->audio_client,
+						 prtd->stream_id);
+				if (ret < 0)
+					break;
+			}
+		}
 	}
-	if (ret < 0)
+	if (ret < 0) {
 		dev_info(dev, "%s: CMD Format block failed\n", __func__);
-	else
-		prtd->state = Q6ASM_STREAM_RUNNING;
+		goto fmt_err;
+	}
 
-	return ret;
+	prtd->state = Q6ASM_STREAM_RUNNING;
 
+	return 0;
+
+fmt_err:
+	q6routing_stream_close(soc_prtd->dai_link->id, substream->stream);
 routing_err:
 	q6asm_cmd(prtd->audio_client, prtd->stream_id,  CMD_CLOSE);
 open_err:
@@ -467,6 +483,7 @@ static int q6asm_dai_close(struct snd_soc_component *component,
 
 	if (prtd->audio_client) {
 		if (prtd->state == Q6ASM_STREAM_RUNNING) {
+			WRITE_ONCE(prtd->state, Q6ASM_STREAM_STOPPED);
 			q6asm_cmd(prtd->audio_client, prtd->stream_id,
 				  CMD_CLOSE);
 			q6asm_unmap_memory_regions(substream->stream,
@@ -569,6 +586,8 @@ static void compress_event_handler(uint32_t opcode, uint32_t token,
 				 * toggling this between 1 and 2.
 				 */
 				prtd->stream_id = (prtd->stream_id == 1 ? 2 : 1);
+				prtd->next_track_stream_id = 0;
+				prtd->next_track_opened = false;
 			}
 
 			snd_compr_drain_notify(prtd->cstream);
@@ -692,20 +711,24 @@ static int q6asm_dai_compr_free(struct snd_soc_component *component,
 
 	if (prtd->audio_client) {
 		if (prtd->state == Q6ASM_STREAM_RUNNING) {
+			scoped_guard(spinlock_irqsave, &prtd->lock)
+				prtd->state = Q6ASM_STREAM_STOPPED;
 			q6asm_cmd(prtd->audio_client, prtd->stream_id,
 				  CMD_CLOSE);
-			if (prtd->next_track_stream_id) {
+			if (prtd->next_track_opened &&
+			    prtd->next_track_stream_id) {
 				q6asm_cmd(prtd->audio_client,
 					  prtd->next_track_stream_id,
 					  CMD_CLOSE);
+				prtd->next_track_opened = false;
 			}
 
 			q6asm_unmap_memory_regions(stream->direction,
 					   prtd->audio_client);
 		}
-		snd_dma_free_pages(&prtd->dma_buffer);
 		q6asm_audio_client_free(prtd->audio_client);
 		prtd->audio_client = NULL;
+		snd_dma_free_pages(&prtd->dma_buffer);
 	}
 	q6routing_stream_close(rtd->dai_link->id, stream->direction);
 	kfree(prtd);
@@ -912,6 +935,40 @@ static int q6asm_dai_compr_set_params(struct snd_soc_component *component,
 		return -EINVAL;
 	}
 
+	if (!runtime->fragments || !runtime->fragment_size ||
+	    size_mul(runtime->fragments, runtime->fragment_size) >
+	    prtd->dma_buffer.bytes)
+		return -EINVAL;
+
+	if (prtd->state == Q6ASM_STREAM_RUNNING) {
+		int close_rc, unmap_rc;
+
+		if (prtd->next_track_stream_id) {
+			scoped_guard(spinlock_irqsave, &prtd->lock)
+				memcpy(&prtd->codec, &params->codec,
+				       sizeof(prtd->codec));
+			return 0;
+		}
+		close_rc = q6asm_cmd(prtd->audio_client, prtd->stream_id, CMD_CLOSE);
+		if (prtd->next_track_opened && prtd->next_track_stream_id)
+			q6asm_cmd(prtd->audio_client,
+				  prtd->next_track_stream_id, CMD_CLOSE);
+		unmap_rc = q6asm_unmap_memory_regions(dir, prtd->audio_client);
+		q6routing_stream_close(rtd->dai_link->id, dir);
+		scoped_guard(spinlock_irqsave, &prtd->lock) {
+			prtd->state = Q6ASM_STREAM_STOPPED;
+			prtd->bytes_sent = 0;
+			prtd->bytes_received = 0;
+			prtd->copied_total = 0;
+			prtd->next_track = false;
+			prtd->next_track_opened = false;
+			prtd->next_track_stream_id = 0;
+			prtd->notify_on_drain = false;
+		}
+		if (close_rc < 0 || unmap_rc < 0)
+			return close_rc < 0 ? close_rc : unmap_rc;
+	}
+
 	prtd->periods = runtime->fragments;
 	prtd->pcm_count = runtime->fragment_size;
 	prtd->pcm_size = runtime->fragments * runtime->fragment_size;
@@ -981,7 +1038,7 @@ static int q6asm_dai_compr_set_metadata(struct snd_soc_component *component,
 		break;
 	case SNDRV_COMPRESS_ENCODER_DELAY:
 		prtd->initial_samples_drop = metadata->value[0];
-		if (prtd->next_track_stream_id) {
+		if (prtd->next_track_stream_id && !prtd->next_track_opened) {
 			ret = q6asm_open_write(prtd->audio_client,
 					       prtd->next_track_stream_id,
 					       prtd->codec.id,
@@ -996,15 +1053,16 @@ static int q6asm_dai_compr_set_metadata(struct snd_soc_component *component,
 								 &prtd->codec,
 								 prtd->next_track_stream_id);
 			if (ret < 0) {
+				q6asm_cmd(prtd->audio_client,
+					  prtd->next_track_stream_id, CMD_CLOSE);
 				dev_err(component->dev, "q6asm_open_write failed\n");
 				return ret;
 			}
+			prtd->next_track_opened = true;
 
 			ret = q6asm_stream_remove_initial_silence(prtd->audio_client,
 						    prtd->next_track_stream_id,
 						    prtd->initial_samples_drop);
-			prtd->next_track_stream_id = 0;
-
 		}
 
 		break;
@@ -1085,6 +1143,9 @@ static int q6asm_compr_copy(struct snd_soc_component *component,
 	u32 app_pointer;
 	uint64_t bytes_received;
 	uint64_t temp_bytes_received;
+
+	if (!prtd->pcm_size || count > prtd->pcm_size)
+		return -EINVAL;
 
 	bytes_received = prtd->bytes_received;
 	temp_bytes_received = bytes_received;
