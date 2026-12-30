@@ -1201,6 +1201,7 @@ static int routing_hw_params(struct snd_soc_component *component,
 	unsigned int be_id = snd_soc_rtd_to_cpu(rtd, 0)->id;
 	struct session_data *session;
 	int path_type;
+	int ret = 0;
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
 		path_type = ADM_PATH_PLAYBACK;
@@ -1220,17 +1221,22 @@ static int routing_hw_params(struct snd_soc_component *component,
 
 	switch (params_format(params)) {
 	case SNDRV_PCM_FORMAT_S16_LE:
-			session->bits_per_sample = 16;
+		session->bits_per_sample = 16;
 		break;
 	case SNDRV_PCM_FORMAT_S24_LE:
-			session->bits_per_sample = 24;
+	case SNDRV_PCM_FORMAT_S24_3LE:
+	case SNDRV_PCM_FORMAT_S32_LE:
+		/* q6asm-dai feeds at most 24 significant bits (ASM PCM V2). */
+		session->bits_per_sample = 24;
 		break;
 	default:
+		/* Do not open the COPP with a stale width from an earlier stream. */
+		ret = -EINVAL;
 		break;
 	}
 
 	mutex_unlock(&data->lock);
-	return 0;
+	return ret;
 }
 
 static int msm_routing_probe(struct snd_soc_component *c)
