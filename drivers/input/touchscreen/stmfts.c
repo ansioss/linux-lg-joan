@@ -361,6 +361,18 @@ static void stmfts_parse_events(struct stmfts_data *sdata)
 
 		switch (event[0]) {
 		case STMFTS_EV_CONTROLLER_READY:
+			complete(&sdata->cmd_done);
+			/*
+			 * An unexpected controller reset drops any live touch
+			 * state in firmware without emitting leave events.
+			 */
+			for (int j = 0; j < STMFTS_MAX_FINGERS; j++) {
+				input_mt_slot(sdata->input, j);
+				input_mt_report_slot_inactive(sdata->input);
+			}
+			mt_event = true;
+			continue;
+
 		case STMFTS_EV_SLEEP_OUT_CONTROLLER_READY:
 		case STMFTS_EV_STATUS:
 			complete(&sdata->cmd_done);
@@ -1183,14 +1195,15 @@ static int stmfts_probe(struct i2c_client *client)
 	}
 
 	/*
-	 * INPUT_MT_DROP_UNUSED: the controller does not always send a leave
-	 * event for every contact it opened, and a slot left occupied is
-	 * indistinguishable from a finger resting on the screen forever. It
-	 * does re-report every live contact on each scan, so letting the frame
-	 * sync drop whatever was not reported reconciles the state safely.
+	 * FTS3670 uses an event FIFO reporting enter, motion, and leave deltas
+	 * rather than re-emitting stationary held contacts on every scan; keep
+	 * INPUT_MT_DROP_UNUSED only for legacy controllers that re-report all
+	 * live contacts per frame.
 	 */
 	err = input_mt_init_slots(sdata->input, STMFTS_MAX_FINGERS,
-				  INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED);
+				  sdata->variant->fts3670_contact_layout ?
+				  INPUT_MT_DIRECT :
+				  (INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED));
 	if (err)
 		return err;
 
