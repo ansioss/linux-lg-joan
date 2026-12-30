@@ -495,6 +495,15 @@ static int ath10k_wow_wakeup(struct ath10k *ar)
 	return 0;
 }
 
+static bool ath10k_wow_supported(struct ath10k *ar)
+{
+	if (ar->hif.bus == ATH10K_BUS_SNOC)
+		return test_bit(WMI_SERVICE_WOW, ar->wmi.svc_map);
+
+	return test_bit(ATH10K_FW_FEATURE_WOWLAN_SUPPORT,
+			ar->running_fw->fw_file.fw_features);
+}
+
 int ath10k_wow_op_suspend(struct ieee80211_hw *hw,
 			  struct cfg80211_wowlan *wowlan)
 {
@@ -503,8 +512,7 @@ int ath10k_wow_op_suspend(struct ieee80211_hw *hw,
 
 	mutex_lock(&ar->conf_mutex);
 
-	if (WARN_ON(!test_bit(ATH10K_FW_FEATURE_WOWLAN_SUPPORT,
-			      ar->running_fw->fw_file.fw_features))) {
+	if (WARN_ON(!ath10k_wow_supported(ar))) {
 		ret = 1;
 		goto exit;
 	}
@@ -555,22 +563,22 @@ void ath10k_wow_op_set_wakeup(struct ieee80211_hw *hw, bool enabled)
 	struct ath10k *ar = hw->priv;
 
 	mutex_lock(&ar->conf_mutex);
-	if (test_bit(ATH10K_FW_FEATURE_WOWLAN_SUPPORT,
-		     ar->running_fw->fw_file.fw_features)) {
+	if (ath10k_wow_supported(ar))
 		device_set_wakeup_enable(ar->dev, enabled);
-	}
 	mutex_unlock(&ar->conf_mutex);
 }
 
 int ath10k_wow_op_resume(struct ieee80211_hw *hw)
 {
 	struct ath10k *ar = hw->priv;
+	bool halt_snoc = false;
+	int cleanup_ret;
 	int ret;
 
 	mutex_lock(&ar->conf_mutex);
 
-	if (WARN_ON(!test_bit(ATH10K_FW_FEATURE_WOWLAN_SUPPORT,
-			      ar->running_fw->fw_file.fw_features))) {
+	/* Disarm a previously armed CE even if capabilities have changed. */
+	if (ar->hif.bus != ATH10K_BUS_SNOC && WARN_ON(!ath10k_wow_supported(ar))) {
 		ret = 1;
 		goto exit;
 	}
@@ -580,20 +588,30 @@ int ath10k_wow_op_resume(struct ieee80211_hw *hw)
 		ath10k_warn(ar, "failed to resume hif: %d\n", ret);
 		goto exit;
 	}
+	if (ar->hif.bus == ATH10K_BUS_SNOC && !ath10k_wow_supported(ar)) {
+		ret = -EIO;
+		goto exit;
+	}
 
 	ret = ath10k_wow_wakeup(ar);
 	if (ret)
 		ath10k_warn(ar, "failed to wakeup from wow: %d\n", ret);
 
-	ret = ath10k_wow_nlo_cleanup(ar);
-	if (ret)
-		ath10k_warn(ar, "failed to cleanup nlo: %d\n", ret);
+	cleanup_ret = ath10k_wow_nlo_cleanup(ar);
+	if (cleanup_ret)
+		ath10k_warn(ar, "failed to cleanup nlo: %d\n", cleanup_ret);
+	if (!ret)
+		ret = cleanup_ret;
 
 exit:
 	if (ret) {
 		switch (ar->state) {
 		case ATH10K_STATE_ON:
 			ar->state = ATH10K_STATE_RESTARTING;
+			if (ar->hif.bus == ATH10K_BUS_SNOC) {
+				set_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags);
+				halt_snoc = true;
+			}
 			ret = 1;
 			break;
 		case ATH10K_STATE_OFF:
@@ -609,13 +627,26 @@ exit:
 	}
 
 	mutex_unlock(&ar->conf_mutex);
+
+	/* mac80211 calls start directly on return 1, without a stop. */
+	if (halt_snoc) {
+		ath10k_drain_tx(ar);
+		cancel_work_sync(&ar->set_coverage_class_work);
+		mutex_lock(&ar->conf_mutex);
+		ath10k_halt(ar);
+		mutex_unlock(&ar->conf_mutex);
+	}
 	return ret;
 }
 
 int ath10k_wow_init(struct ath10k *ar)
 {
-	if (!test_bit(ATH10K_FW_FEATURE_WOWLAN_SUPPORT,
-		      ar->running_fw->fw_file.fw_features))
+	/*
+	 * On SNOC the running firmware is loaded by the WLAN remoteproc and
+	 * reports its capabilities directly through the QMI/WMI service map,
+	 * so ath10k_wow_supported() treats WMI_SERVICE_WOW as authoritative.
+	 */
+	if (!ath10k_wow_supported(ar))
 		return 0;
 
 	if (WARN_ON(!test_bit(WMI_SERVICE_WOW, ar->wmi.svc_map)))

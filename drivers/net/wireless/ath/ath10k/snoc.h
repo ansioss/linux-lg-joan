@@ -85,6 +85,9 @@ struct ath10k_snoc {
 	struct notifier_block nb;
 	void *notifier;
 	unsigned long flags;
+	/* Both fields are protected by conf_mutex. */
+	bool ce_irqs_enabled;
+	bool wake_armed;
 	bool xo_cal_supported;
 	u32 xo_cal_data;
 	DECLARE_BITMAP(pending_ce_irqs, CE_COUNT_MAX);

@@ -1209,6 +1209,8 @@ struct ath10k {
 	struct work_struct register_work;
 	struct work_struct restart_work;
 	struct work_struct recovery_check_work;
+	/* Serialized by the wiphy lock in mac80211 start/stop. */
+	bool recovery_disabled;
 	struct work_struct bundle_tx_work;
 	struct work_struct tx_complete_work;
 

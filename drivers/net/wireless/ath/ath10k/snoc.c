@@ -925,8 +925,13 @@ static void ath10k_snoc_buffer_cleanup(struct ath10k *ar)
 
 static void ath10k_snoc_hif_stop(struct ath10k *ar)
 {
-	if (!test_bit(ATH10K_FLAG_CRASH_FLUSH, &ar->dev_flags))
+	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
+
+	lockdep_assert_held(&ar->conf_mutex);
+	if (ar_snoc->ce_irqs_enabled) {
 		ath10k_snoc_irq_disable(ar);
+		ar_snoc->ce_irqs_enabled = false;
+	}
 
 	ath10k_core_napi_sync_disable(ar);
 	ath10k_snoc_buffer_cleanup(ar);
@@ -941,9 +946,11 @@ static int ath10k_snoc_hif_start(struct ath10k *ar)
 
 	netif_threaded_enable(ar->napi_dev);
 	ath10k_core_napi_enable(ar);
-	/* IRQs are left enabled when we restart due to a firmware crash */
-	if (!test_bit(ATH10K_SNOC_FLAG_RECOVERY, &ar_snoc->flags))
+	/* The QMI recovery flag does not describe the Linux IRQ depth. */
+	if (!ar_snoc->ce_irqs_enabled) {
 		ath10k_snoc_irq_enable(ar);
+		ar_snoc->ce_irqs_enabled = true;
+	}
 	ath10k_snoc_rx_post(ar);
 
 	clear_bit(ATH10K_SNOC_FLAG_RECOVERY, &ar_snoc->flags);
@@ -1154,12 +1161,22 @@ static int ath10k_snoc_hif_suspend(struct ath10k *ar)
 	if (!device_may_wakeup(ar->dev))
 		return -EPERM;
 
+	if (ar_snoc->wake_armed) {
+		ret = disable_irq_wake(ar_snoc->ce_irqs[ATH10K_SNOC_WAKE_IRQ].irq_line);
+		if (ret) {
+			ath10k_warn(ar, "wakeup irq remains armed: %d\n", ret);
+			return -EBUSY;
+		}
+		ar_snoc->wake_armed = false;
+	}
+
 	ret = enable_irq_wake(ar_snoc->ce_irqs[ATH10K_SNOC_WAKE_IRQ].irq_line);
 	if (ret) {
 		ath10k_err(ar, "failed to enable wakeup irq :%d\n", ret);
 		return ret;
 	}
 
+	ar_snoc->wake_armed = true;
 	ath10k_dbg(ar, ATH10K_DBG_SNOC, "snoc device suspended\n");
 
 	return ret;
@@ -1170,18 +1187,19 @@ static int ath10k_snoc_hif_resume(struct ath10k *ar)
 	struct ath10k_snoc *ar_snoc = ath10k_snoc_priv(ar);
 	int ret;
 
-	if (!device_may_wakeup(ar->dev))
-		return -EPERM;
+	if (!ar_snoc->wake_armed)
+		return 0;
 
 	ret = disable_irq_wake(ar_snoc->ce_irqs[ATH10K_SNOC_WAKE_IRQ].irq_line);
 	if (ret) {
-		ath10k_err(ar, "failed to disable wakeup irq: %d\n", ret);
+		ath10k_warn(ar, "failed to disable wakeup irq: %d\n", ret);
 		return ret;
 	}
 
+	ar_snoc->wake_armed = false;
 	ath10k_dbg(ar, ATH10K_DBG_SNOC, "snoc device resumed\n");
 
-	return ret;
+	return 0;
 }
 #endif
 

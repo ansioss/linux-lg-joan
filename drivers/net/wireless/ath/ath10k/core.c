@@ -2503,7 +2503,10 @@ static void ath10k_core_recovery_check_work(struct work_struct *work)
 	if (atomic_read(&ar->fail_cont_count) >= ATH10K_RECOVERY_MAX_FAIL_COUNT) {
 		ath10k_err(ar, "consecutive fail %d times, will shutdown driver!",
 			   atomic_read(&ar->fail_cont_count));
-		ar->state = ATH10K_STATE_WEDGED;
+		guard(mutex)(&ar->conf_mutex);
+		if (ar->state != ATH10K_STATE_OFF &&
+		    atomic_read(&ar->fail_cont_count) >= ATH10K_RECOVERY_MAX_FAIL_COUNT)
+			ar->state = ATH10K_STATE_WEDGED;
 		return;
 	}
 
@@ -3729,6 +3732,10 @@ struct ath10k *ath10k_core_create(size_t priv_size, struct device *dev,
 	INIT_WORK(&ar->register_work, ath10k_core_register_work);
 	INIT_WORK(&ar->restart_work, ath10k_core_restart);
 	INIT_WORK(&ar->recovery_check_work, ath10k_core_recovery_check_work);
+	if (bus == ATH10K_BUS_SNOC) {
+		disable_work(&ar->recovery_check_work);
+		ar->recovery_disabled = true;
+	}
 	INIT_WORK(&ar->set_coverage_class_work,
 		  ath10k_core_set_coverage_class_work);
 

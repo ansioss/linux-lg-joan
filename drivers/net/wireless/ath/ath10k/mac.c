@@ -324,16 +324,14 @@ static int ath10k_install_key(struct ath10k_vif *arvif,
 	if (ret)
 		return ret;
 
-	/* The tested WCN3990 firmware did not provide a matching completion
-	 * before the driver timeout after deleting a pairwise key. Qualcomm's
-	 * downstream driver also reports key commands complete without waiting
-	 * for this indication. Keep waiting for real key installs and group-key
-	 * replacement, but avoid three seconds of teardown latency here.
+	/* On devices with qcom,skip-pairwise-delete-key-wait (such as WCN3990),
+	 * firmware does not send an install_key_done completion on pairwise
+	 * DISABLE_KEY teardown, stalling wiphy teardown by 3 s.
 	 */
 	if (cmd == DISABLE_KEY && !(flags & WMI_KEY_GROUP) &&
 	    ar->skip_pairwise_delete_key_wait) {
 		ath10k_dbg(ar, ATH10K_DBG_MAC,
-			   "mac skip pairwise delete key completion wait vdev %i peer %pM\n",
+			   "mac skip delete key completion wait vdev %i peer %pM\n",
 			   arvif->vdev_id, macaddr);
 		return 0;
 	}
@@ -1985,6 +1983,13 @@ static int ath10k_mac_vif_setup_ps(struct ath10k_vif *arvif)
 	}
 
 	if (!arvif->is_started) {
+		/* On WCN3990 (WLAN.HL.1.0/1.1), sending WMI set_psmode on an
+		 * unstarted or stopped vdev triggers a firmware exception
+		 * (EX:wlan_process).
+		 */
+		if (QCA_REV_WCN3990(ar))
+			return 0;
+
 		/* mac80211 can update vif powersave state while disconnected.
 		 * Firmware doesn't behave nicely and consumes more power than
 		 * necessary if PS is disabled on a non-started vdev. Hence
@@ -5406,6 +5411,10 @@ static int ath10k_start(struct ieee80211_hw *hw)
 
 	ar->radar_conf_state = ATH10K_RADAR_CONFIRMATION_IDLE;
 
+	if (ar->recovery_disabled) {
+		enable_work(&ar->recovery_check_work);
+		ar->recovery_disabled = false;
+	}
 	mutex_unlock(&ar->conf_mutex);
 	return 0;
 
@@ -5426,6 +5435,7 @@ err:
 static void ath10k_stop(struct ieee80211_hw *hw, bool suspend)
 {
 	struct ath10k *ar = hw->priv;
+	bool reset_recovery = false;
 	u32 opt;
 
 	ath10k_drain_tx(ar);
@@ -5450,13 +5460,32 @@ static void ath10k_stop(struct ieee80211_hw *hw, bool suspend)
 			}
 		}
 		ar->state = ATH10K_STATE_OFF;
+		reset_recovery = true;
 	}
 	mutex_unlock(&ar->conf_mutex);
 
 	cancel_work_sync(&ar->set_coverage_class_work);
 	cancel_delayed_work_sync(&ar->scan.timeout);
+	/* Keep QMI from requeueing recovery after OFF. Never wait under conf_mutex. */
+	if (ar->hif.bus == ATH10K_BUS_SNOC) {
+		if (!ar->recovery_disabled) {
+			disable_work_sync(&ar->recovery_check_work);
+			ar->recovery_disabled = true;
+		}
+		reset_recovery = true;
+	} else {
+		cancel_work_sync(&ar->recovery_check_work);
+	}
 	cancel_work_sync(&ar->restart_work);
-	cancel_work_sync(&ar->recovery_check_work);
+
+	/*
+	 * A recovery abandoned by this stop can never complete across
+	 * suspend/stop. Reset bookkeeping only after both works are cancelled.
+	 */
+	if (reset_recovery) {
+		atomic_set(&ar->pending_recovery, 0);
+		atomic_set(&ar->fail_cont_count, 0);
+	}
 }
 
 static int ath10k_config_ps(struct ath10k *ar)
