@@ -424,6 +424,7 @@ struct smb_chip {
 	struct delayed_work status_change_work;
 	struct delayed_work icl_retry_work;
 	int cable_irq;
+	int dc_irq;
 	bool wakeup_enabled;
 
 	struct iio_channel *usb_in_i_chan;
@@ -509,13 +510,19 @@ static int smb_apsd_get_charger_type(struct smb_chip *chip, int *val)
 static int smb_get_prop_status(struct smb_chip *chip, int *val)
 {
 	unsigned char stat[2];
-	int usb_online = 0;
+	unsigned int path;
+	int input_online;
 	int rc;
 
-	rc = smb_get_prop_usb_online(chip, &usb_online);
-	if (!usb_online) {
-		*val = POWER_SUPPLY_STATUS_DISCHARGING;
+	/* The same battery charger accepts the wireless receiver on DCIN. */
+	rc = regmap_read(chip->regmap, chip->base + POWER_PATH_STATUS, &path);
+	if (rc < 0)
 		return rc;
+	input_online = (path & (P_PATH_USE_USBIN_BIT | P_PATH_USE_DCIN_BIT)) &&
+		       (path & P_PATH_VALID_INPUT_POWER_SOURCE_STS_BIT);
+	if (!input_online) {
+		*val = POWER_SUPPLY_STATUS_DISCHARGING;
+		return 0;
 	}
 
 	rc = regmap_bulk_read(chip->regmap,
@@ -1032,6 +1039,24 @@ static irqreturn_t smb_handle_batt_overvoltage(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+static irqreturn_t smb_handle_dc_plugin(int irq, void *data)
+{
+	struct smb_chip *chip = data;
+
+	/* DCIN is also an external power source and must wake a sleeping AP. */
+	pm_wakeup_event(chip->dev, 5000);
+	if (smp_load_acquire(&chip->ready))
+		power_supply_changed(chip->chg_psy);
+	return IRQ_HANDLED;
+}
+
+static void smb_disable_dc_wake(void *data)
+{
+	struct smb_chip *chip = data;
+
+	disable_irq_wake(chip->dc_irq);
+}
+
 static irqreturn_t smb_handle_usb_plugin(int irq, void *data)
 {
 	struct smb_chip *chip = data;
@@ -1514,6 +1539,23 @@ static int smb_probe(struct platform_device *pdev)
 	rc = devm_device_init_wakeup(chip->dev);
 	if (rc)
 		return rc;
+
+	chip->dc_irq = platform_get_irq_byname_optional(pdev, "dc-plugin");
+	if (chip->dc_irq == -EPROBE_DEFER)
+		return chip->dc_irq;
+	if (chip->dc_irq > 0) {
+		rc = devm_request_threaded_irq(chip->dev, chip->dc_irq, NULL,
+					       smb_handle_dc_plugin, IRQF_ONESHOT,
+					       "dc-plugin", chip);
+		if (rc)
+			return rc;
+		rc = enable_irq_wake(chip->dc_irq);
+		if (rc)
+			return rc;
+		rc = devm_add_action_or_reset(chip->dev, smb_disable_dc_wake, chip);
+		if (rc)
+			return rc;
+	}
 
 	rc = devm_pm_set_wake_irq(chip->dev, chip->cable_irq);
 	if (rc < 0)
