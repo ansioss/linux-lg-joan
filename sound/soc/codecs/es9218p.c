@@ -132,7 +132,15 @@
 
 #define ES9218P_DPLL_BW_SHIFT		4
 #define ES9218P_DPLL_BW_LOW_NIB		0x0a
-#define ES9218P_DPLL_BW_DEFAULT		8	/* 0x8a */
+/*
+ * Low-jitter DPLL loop bandwidth (2 -> Reg #12 = 0x2a): on MSM8998, LPASS
+ * derives 44.1 kHz 64*fs BCLK (2.8224 MHz) from the 19.2 MHz SoC XO via a
+ * fractional M/N:D divider (1000/147), which induces ~61 ppm dpll_num
+ * tracking jitter at LG's wide bandwidth 8 (0x8a). Bandwidth 2 attenuates
+ * incoming SoC clock jitter 64x (< 1 ppm) against JOAN's local 45.1584 MHz
+ * audio crystal while locking reliably across 44.1..384 kHz.
+ */
+#define ES9218P_DPLL_BW_DEFAULT		2	/* 0x2a */
 #define ES9218P_MASTER_TRIM_STEPS	40	/* -20.0 .. 0.0 dB in 0.5 dB steps */
 #define ES9218P_MAX_VALID_OHMS		100000U
 
@@ -1793,7 +1801,7 @@ static int es9218p_i2c_probe(struct i2c_client *i2c)
 	es9218p->filter_headroom = true;
 	es9218p->clk_gear = ES9218P_CLK_GEAR_FULL_M1; /* Full 45.1584 MHz (M/1) */
 	es9218p->dpll_bw = ES9218P_DPLL_BW_DEFAULT;
-	es9218p->master_trim_idx = ES9218P_MASTER_TRIM_STEPS - 1; /* -0.5 dB intersample headroom */
+	es9218p->master_trim_idx = ES9218P_MASTER_TRIM_STEPS; /* 0.0 dB (0x7fffffff) */
 	es9218p->hpa_hiq = true; /* High-Q amp bias ON (#48 = 0x4f) */
 	es9218p->sample_rate = 48000;
 	es9218p->word_len = ES9218P_SERIAL_LEN_32;
