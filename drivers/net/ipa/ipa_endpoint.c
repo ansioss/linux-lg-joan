@@ -1895,7 +1895,8 @@ int ipa_endpoint_suspend_one(struct ipa_endpoint *endpoint)
 				endpoint->channel_id);
 		if (!endpoint->toward_ipa) {
 			(void)ipa_endpoint_program_suspend(endpoint, false);
-			ipa_endpoint_replenish_enable(endpoint);
+			if (!err)
+				ipa_endpoint_replenish_enable(endpoint);
 		}
 	}
 
@@ -1912,15 +1913,14 @@ void ipa_endpoint_resume_one(struct ipa_endpoint *endpoint)
 		return;
 
 	ret = gsi_channel_resume(gsi, endpoint->channel_id);
-	if (ret) {
+	if (ret)
 		dev_err(dev, "error %d resuming channel %u\n", ret,
 			endpoint->channel_id);
-		return;
-	}
 
 	if (!endpoint->toward_ipa) {
 		(void)ipa_endpoint_program_suspend(endpoint, false);
-		ipa_endpoint_replenish_enable(endpoint);
+		if (!ret)
+			ipa_endpoint_replenish_enable(endpoint);
 	}
 }
 

@@ -23,6 +23,7 @@
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/pm_wakeirq.h>
+#include <linux/spinlock.h>
 #include <linux/types.h>
 
 #include "ipa.h"
@@ -41,6 +42,7 @@
  */
 struct ipa_interrupt {
 	struct ipa *ipa;
+	spinlock_t lock;
 	u32 irq;
 	u32 enabled;
 	unsigned long *suspend_enabled;
@@ -111,9 +113,12 @@ static irqreturn_t ipa_isr_thread(int irq, void *dev_id)
 {
 	struct ipa_interrupt *interrupt = dev_id;
 	struct ipa *ipa = interrupt->ipa;
-	u32 enabled = interrupt->enabled;
+	irqreturn_t irq_ret = IRQ_HANDLED;
 	struct device *dev = ipa->dev;
 	const struct reg *reg;
+	bool handled = false;
+	u32 budget = 256;
+	u32 enabled;
 	u32 pending;
 	u32 offset;
 	u32 mask;
@@ -125,56 +130,90 @@ static irqreturn_t ipa_isr_thread(int irq, void *dev_id)
 
 	/* The status register indicates which conditions are present,
 	 * including conditions whose interrupt is not enabled.  Handle
-	 * only the enabled ones.
+	 * only the enabled ones, re-reading interrupt->enabled and bounding
+	 * iterations so a stuck TX_SUSPEND or SSR glitch cannot livelock CPU.
 	 */
 	reg = ipa_reg(ipa, IPA_IRQ_STTS);
 	offset = reg_offset(reg);
 	pending = ioread32(ipa->reg_virt + offset);
-	while ((mask = pending & enabled)) {
+	while (pending != ~0U) {
+		enabled = READ_ONCE(interrupt->enabled);
+		mask = pending & enabled;
+		if (!mask)
+			break;
+		if (!budget--) {
+			const struct reg *en_reg = ipa_reg(ipa, IPA_IRQ_EN);
+			unsigned long flags;
+
+			dev_warn_ratelimited(dev,
+					     "IPA IRQ storm: pending 0x%08x enabled 0x%08x\n",
+					     pending, enabled);
+			/* Re-pulse IRQ_EN under lock so edge-triggered GIC re-latches current enabled bits. */
+			spin_lock_irqsave(&interrupt->lock, flags);
+			iowrite32(0, ipa->reg_virt + reg_offset(en_reg));
+			iowrite32(interrupt->enabled, ipa->reg_virt + reg_offset(en_reg));
+			spin_unlock_irqrestore(&interrupt->lock, flags);
+			irq_ret = handled ? IRQ_HANDLED : IRQ_NONE;
+			break;
+		}
 		do {
 			u32 irq_id = __ffs(mask);
 
 			mask ^= BIT(irq_id);
 
 			ipa_interrupt_process(interrupt, irq_id);
+			handled = true;
 		} while (mask);
 		pending = ioread32(ipa->reg_virt + offset);
 	}
 
 	/* If any disabled interrupts are pending, clear them */
-	if (pending) {
-		dev_dbg(dev, "clearing disabled IPA interrupts 0x%08x\n",
-			pending);
-		reg = ipa_reg(ipa, IPA_IRQ_CLR);
-		iowrite32(pending, ipa->reg_virt + reg_offset(reg));
+	if (pending && pending != ~0U) {
+		enabled = READ_ONCE(interrupt->enabled);
+		if (pending & ~enabled) {
+			dev_dbg(dev, "clearing disabled IPA interrupts 0x%08x\n",
+				pending & ~enabled);
+			reg = ipa_reg(ipa, IPA_IRQ_CLR);
+			iowrite32(pending & ~enabled,
+				  ipa->reg_virt + reg_offset(reg));
+		}
 	}
 out_power_put:
 	(void)pm_runtime_put_autosuspend(dev);
 
-	return IRQ_HANDLED;
+	return irq_ret;
 }
 
 static void ipa_interrupt_enabled_update(struct ipa *ipa)
 {
 	const struct reg *reg = ipa_reg(ipa, IPA_IRQ_EN);
 
-	iowrite32(ipa->interrupt->enabled, ipa->reg_virt + reg_offset(reg));
+	iowrite32(READ_ONCE(ipa->interrupt->enabled),
+		  ipa->reg_virt + reg_offset(reg));
 }
 
 /* Enable an IPA interrupt type */
 void ipa_interrupt_enable(struct ipa *ipa, enum ipa_irq_id ipa_irq)
 {
-	/* Update the IPA interrupt mask to enable it */
-	ipa->interrupt->enabled |= BIT(ipa_irq);
+	unsigned long flags;
+
+	spin_lock_irqsave(&ipa->interrupt->lock, flags);
+	WRITE_ONCE(ipa->interrupt->enabled,
+		   ipa->interrupt->enabled | BIT(ipa_irq));
 	ipa_interrupt_enabled_update(ipa);
+	spin_unlock_irqrestore(&ipa->interrupt->lock, flags);
 }
 
 /* Disable an IPA interrupt type */
 void ipa_interrupt_disable(struct ipa *ipa, enum ipa_irq_id ipa_irq)
 {
-	/* Update the IPA interrupt mask to disable it */
-	ipa->interrupt->enabled &= ~BIT(ipa_irq);
+	unsigned long flags;
+
+	spin_lock_irqsave(&ipa->interrupt->lock, flags);
+	WRITE_ONCE(ipa->interrupt->enabled,
+		   ipa->interrupt->enabled & ~BIT(ipa_irq));
 	ipa_interrupt_enabled_update(ipa);
+	spin_unlock_irqrestore(&ipa->interrupt->lock, flags);
 }
 
 void ipa_interrupt_irq_disable(struct ipa *ipa)
@@ -260,10 +299,8 @@ int ipa_interrupt_config(struct ipa *ipa)
 	interrupt->enabled = 0;
 	interrupt->suspend_enabled = bitmap_zalloc(ipa->endpoint_count,
 						   GFP_KERNEL);
-	if (!interrupt->suspend_enabled) {
-		ret = -ENOMEM;
-		goto err_kfree;
-	}
+	if (!interrupt->suspend_enabled)
+		return -ENOMEM;
 
 	/* Disable IPA interrupt types */
 	reg = ipa_reg(ipa, IPA_IRQ_EN);
@@ -299,8 +336,6 @@ err_free_irq:
 	free_irq(interrupt->irq, interrupt);
 err_free_bitmap:
 	bitmap_free(interrupt->suspend_enabled);
-err_kfree:
-	kfree(interrupt);
 
 	return ret;
 }
@@ -332,6 +367,7 @@ struct ipa_interrupt *ipa_interrupt_init(struct platform_device *pdev)
 	interrupt = kzalloc_obj(*interrupt);
 	if (!interrupt)
 		return ERR_PTR(-ENOMEM);
+	spin_lock_init(&interrupt->lock);
 	interrupt->irq = irq;
 
 	return interrupt;
