@@ -501,16 +501,23 @@ static int q6asm_dai_close(struct snd_soc_component *component,
 static snd_pcm_uframes_t q6asm_dai_pointer(struct snd_soc_component *component,
 					   struct snd_pcm_substream *substream)
 {
-
 	struct snd_pcm_runtime *runtime = substream->runtime;
 	struct q6asm_dai_rtd *prtd = runtime->private_data;
 	snd_pcm_uframes_t ptr;
 
-	ptr = q6asm_get_hw_pointer(prtd->audio_client, substream->stream) * runtime->period_size;
-	if (ptr)
-		return ptr - 1;
+	/*
+	 * Report exact ring position without subtracting 1 frame when ptr > 0:
+	 * with IRQ-driven PipeWire (disable-tsched + headroom), the asymmetric
+	 * -1 offset between ptr == 0 and ptr > 0 leaves snd_pcm_avail() at
+	 * avail_min - 1 (e.g. 23935 < 23936) after follower attach/detach and
+	 * deadlocks playback poll() forever without declaring an XRUN.
+	 */
+	ptr = q6asm_get_hw_pointer(prtd->audio_client, substream->stream) *
+	      runtime->period_size;
+	if (ptr >= runtime->buffer_size)
+		ptr = 0;
 
-	return 0;
+	return ptr;
 }
 
 static int q6asm_dai_hw_params(struct snd_soc_component *component,
