@@ -17,6 +17,7 @@
 #include <linux/pm_opp.h>
 #include <linux/regmap.h>
 #include <linux/sizes.h>
+#include <linux/spinlock.h>
 #define CREATE_TRACE_POINTS
 #include "trace_icc-bwmon.h"
 
@@ -179,6 +180,9 @@ struct icc_bwmon_data {
 };
 
 struct icc_bwmon {
+	/* Serialize the lockless regmaps with PM, also on a shared IRQ. */
+	raw_spinlock_t irq_lock;
+	bool suspended;
 	struct device *dev;
 	const struct icc_bwmon_data *data;
 	int irq;
@@ -192,7 +196,6 @@ struct icc_bwmon {
 	unsigned int current_kbps;
 	/* Vote for measured traffic * 100 / io_percent */
 	unsigned int io_percent;
-	unsigned int vote_kbps;
 };
 
 /* BWMON v4 */
@@ -566,11 +569,15 @@ static void bwmon_set_threshold(struct icc_bwmon *bwmon,
 static void bwmon_start(struct icc_bwmon *bwmon)
 {
 	const struct icc_bwmon_data *data = bwmon->data;
+	struct dev_pm_opp *opp;
 	u32 bw_low = 0;
 	int window;
 
-	/* No need to check for errors, as this must have succeeded before. */
-	dev_pm_opp_put(dev_pm_opp_find_bw_ceil(bwmon->dev, &bw_low, 0));
+	opp = dev_pm_opp_find_bw_ceil(bwmon->dev, &bw_low, 0);
+	if (!IS_ERR(opp))
+		dev_pm_opp_put(opp);
+	if (bwmon->io_percent)
+		bw_low = mult_frac(bw_low, bwmon->io_percent, 100);
 
 	bwmon_clear_counters(bwmon, true);
 
@@ -601,7 +608,11 @@ static void bwmon_start(struct icc_bwmon *bwmon)
 			   BWMON_ZONE_ACTIONS_ZONE3);
 
 	bwmon_clear_irq(bwmon);
-	bwmon_enable(bwmon, BWMON_IRQ_ENABLE_MASK);
+
+	scoped_guard(raw_spinlock_irqsave, &bwmon->irq_lock) {
+		bwmon->suspended = false;
+		bwmon_enable(bwmon, BWMON_IRQ_ENABLE_MASK);
+	}
 }
 
 static irqreturn_t bwmon_intr(int irq, void *dev_id)
@@ -609,6 +620,10 @@ static irqreturn_t bwmon_intr(int irq, void *dev_id)
 	struct icc_bwmon *bwmon = dev_id;
 	unsigned int status, max;
 	int zone;
+
+	guard(raw_spinlock_irqsave)(&bwmon->irq_lock);
+	if (bwmon->suspended)
+		return IRQ_NONE;
 
 	if (regmap_field_read(bwmon->regs[F_IRQ_STATUS], &status))
 		return IRQ_NONE;
@@ -635,8 +650,11 @@ static irqreturn_t bwmon_intr(int irq, void *dev_id)
 	 * window.  Downstream kernel for BWMONv4 (called BWMON type 2 in
 	 * downstream) always increments the max bytes count by one.
 	 */
-	if (regmap_field_read(bwmon->regs[F_ZONE0_MAX + zone], &max))
-		return IRQ_NONE;
+	if (regmap_field_read(bwmon->regs[F_ZONE0_MAX + zone], &max)) {
+		bwmon_clear_irq(bwmon);
+		bwmon_enable(bwmon, BWMON_IRQ_ENABLE_MASK);
+		return IRQ_HANDLED;
+	}
 
 	max += 1;
 	max *= bwmon->data->count_unit_kb;
@@ -650,28 +668,47 @@ static irqreturn_t bwmon_intr_thread(int irq, void *dev_id)
 	struct icc_bwmon *bwmon = dev_id;
 	unsigned int irq_enable = 0;
 	struct dev_pm_opp *opp, *target_opp;
-	unsigned int bw_kbps, up_kbps, down_kbps, meas_kbps;
+	unsigned int bw_kbps, up_kbps, down_kbps, meas_kbps, scale_pct;
 
-	bw_kbps = bwmon->target_kbps;
 	meas_kbps = bwmon->target_kbps;
+	scale_pct = (bwmon->io_percent && bwmon->io_percent < 100) ?
+		    bwmon->io_percent : 100;
+
+	/*
+	 * When io_percent < 100, scale the measured bus demand up to the vote
+	 * domain first so OPP selection, down-IRQ gating, and the measured-domain
+	 * hardware thresholds stay aligned and never strand an elevated DDR vote.
+	 */
+	if (scale_pct < 100)
+		bw_kbps = min_t(u64, div_u64((u64)meas_kbps * 100, scale_pct),
+				bwmon->max_bw_kbps);
+	else
+		bw_kbps = meas_kbps;
 
 	target_opp = dev_pm_opp_find_bw_ceil(bwmon->dev, &bw_kbps, 0);
 	if (IS_ERR(target_opp) && PTR_ERR(target_opp) == -ERANGE)
 		target_opp = dev_pm_opp_find_bw_floor(bwmon->dev, &bw_kbps, 0);
 
-	if (IS_ERR(target_opp))
+	if (IS_ERR(target_opp)) {
+		scoped_guard(raw_spinlock_irqsave, &bwmon->irq_lock) {
+			if (!bwmon->suspended) {
+				bwmon_clear_irq(bwmon);
+				bwmon_enable(bwmon, BWMON_IRQ_ENABLE_MASK);
+			}
+		}
 		return IRQ_HANDLED;
+	}
 
 	bwmon->target_kbps = bw_kbps;
 
 	bw_kbps--;
 	opp = dev_pm_opp_find_bw_floor(bwmon->dev, &bw_kbps, 0);
 	if (IS_ERR(opp) && PTR_ERR(opp) == -ERANGE)
-		down_kbps = bwmon->target_kbps;
+		down_kbps = mult_frac(bwmon->target_kbps, scale_pct, 100);
 	else
-		down_kbps = bw_kbps;
+		down_kbps = mult_frac(bw_kbps, scale_pct, 100);
 
-	up_kbps = bwmon->target_kbps + 1;
+	up_kbps = mult_frac(bwmon->target_kbps, scale_pct, 100) + 1;
 
 	if (bwmon->target_kbps >= bwmon->max_bw_kbps)
 		irq_enable = BIT(1);
@@ -680,41 +717,28 @@ static irqreturn_t bwmon_intr_thread(int irq, void *dev_id)
 	else
 		irq_enable = BWMON_IRQ_ENABLE_MASK;
 
-	bwmon_set_threshold(bwmon, bwmon->regs[F_THRESHOLD_HIGH],
-			    up_kbps);
-	bwmon_set_threshold(bwmon, bwmon->regs[F_THRESHOLD_MED],
-			    down_kbps);
-	bwmon_clear_counters(bwmon, false);
-	bwmon_clear_irq(bwmon);
-	bwmon_enable(bwmon, irq_enable);
+	scoped_guard(raw_spinlock_irqsave, &bwmon->irq_lock) {
+		if (bwmon->suspended)
+			goto put_opps;
+
+		bwmon_set_threshold(bwmon, bwmon->regs[F_THRESHOLD_HIGH],
+				    up_kbps);
+		bwmon_set_threshold(bwmon, bwmon->regs[F_THRESHOLD_MED],
+				    down_kbps);
+		bwmon_clear_counters(bwmon, false);
+		bwmon_clear_irq(bwmon);
+		bwmon_enable(bwmon, irq_enable);
+	}
 
 	trace_qcom_bwmon_update(dev_name(bwmon->dev), meas_kbps, up_kbps, down_kbps);
 
-	if (bwmon->io_percent < 100) {
-		/*
-		 * The CPUs can only generate as much traffic as the current
-		 * vote lets through; vote above the measured level so the
-		 * monitor can see demand grow, as the vendor bw_hwmon did.
-		 * Scale the measurement, not the OPP it rounded up to, or
-		 * even an idle system never votes below the floor's headroom.
-		 */
-		unsigned int vote_kbps = min_t(u64, (u64)meas_kbps * 100 /
-					      bwmon->io_percent, bwmon->max_bw_kbps);
-		struct dev_pm_opp *vote_opp =
-			dev_pm_opp_find_bw_ceil(bwmon->dev, &vote_kbps, 0);
-
-		if (!IS_ERR(vote_opp)) {
-			if (vote_kbps != bwmon->vote_kbps) {
-				dev_pm_opp_set_opp(bwmon->dev, vote_opp);
-				bwmon->vote_kbps = vote_kbps;
-			}
-			dev_pm_opp_put(vote_opp);
-		}
-	} else if (bwmon->target_kbps != bwmon->current_kbps) {
-		dev_pm_opp_set_opp(bwmon->dev, target_opp);
+	if (bwmon->target_kbps != bwmon->current_kbps) {
+		if (dev_pm_opp_set_opp(bwmon->dev, target_opp))
+			goto put_opps;
+		bwmon->current_kbps = bwmon->target_kbps;
 	}
-	bwmon->current_kbps = bwmon->target_kbps;
 
+put_opps:
 	dev_pm_opp_put(target_opp);
 	if (!IS_ERR(opp))
 		dev_pm_opp_put(opp);
@@ -836,6 +860,8 @@ static int bwmon_probe(struct platform_device *pdev)
 	of_property_read_u32(dev->of_node, "qcom,io-percent", &bwmon->io_percent);
 	bwmon->io_percent = clamp(bwmon->io_percent, 1U, 100U);
 
+	raw_spin_lock_init(&bwmon->irq_lock);
+	bwmon->suspended = true;
 	bwmon_disable(bwmon);
 
 	/*
@@ -854,11 +880,23 @@ static int bwmon_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static void bwmon_quiesce(struct icc_bwmon *bwmon)
+{
+	scoped_guard(raw_spinlock_irqsave, &bwmon->irq_lock) {
+		bwmon->suspended = true;
+		bwmon_disable(bwmon);
+		bwmon_clear_irq(bwmon);
+	}
+
+	/* A thread past the last MMIO write may still be voting. */
+	synchronize_irq(bwmon->irq);
+}
+
 static void bwmon_remove(struct platform_device *pdev)
 {
 	struct icc_bwmon *bwmon = platform_get_drvdata(pdev);
 
-	bwmon_disable(bwmon);
+	bwmon_quiesce(bwmon);
 	free_irq(bwmon->irq, bwmon);
 }
 
@@ -920,12 +958,45 @@ static const struct of_device_id bwmon_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, bwmon_of_match);
 
+static int bwmon_suspend(struct device *dev)
+{
+	struct icc_bwmon *bwmon = dev_get_drvdata(dev);
+	int ret;
+
+	/* Drop our path's bandwidth request only after the IRQ is idle. */
+	bwmon_quiesce(bwmon);
+
+	ret = dev_pm_opp_set_opp(dev, NULL);
+	if (ret) {
+		dev_warn(dev, "failed to drop bandwidth vote: %d\n", ret);
+	} else {
+		bwmon->target_kbps = 0;
+		bwmon->current_kbps = 0;
+	}
+
+	/* Never abort suspend over a vote drop: PM core would skip resume. */
+	return 0;
+}
+
+static int bwmon_resume(struct device *dev)
+{
+	struct icc_bwmon *bwmon = dev_get_drvdata(dev);
+
+	/* bwmon_start() reprograms the monitor from scratch. */
+	bwmon_start(bwmon);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(bwmon_pm_ops, bwmon_suspend, bwmon_resume);
+
 static struct platform_driver bwmon_driver = {
 	.probe = bwmon_probe,
 	.remove = bwmon_remove,
 	.driver = {
 		.name = "qcom-bwmon",
 		.of_match_table = bwmon_of_match,
+		.pm = pm_sleep_ptr(&bwmon_pm_ops),
 	},
 };
 module_platform_driver(bwmon_driver);
