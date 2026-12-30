@@ -8,11 +8,15 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/cleanup.h>
+#include <linux/devm-helpers.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/workqueue.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 
@@ -89,6 +93,7 @@
 
 /* The manager needs a few tries to leave "wait for I2C settings" state. */
 #define TFA9872_START_RETRIES		50
+#define TFA9872_START_POLL_MS		2
 
 /*
  * TDMSPKG, the amplifier's own level control.  NXP's header calls it "total
@@ -118,6 +123,10 @@ struct tfa989x {
 	struct regmap *regmap;
 	struct regulator *vddd_supply;
 	struct gpio_desc *rcv_gpiod;
+	struct delayed_work start_work;
+	struct mutex start_lock; /* serializes asynchronous TFA9872 SWS startup */
+	unsigned int start_tries;
+	bool amp_wanted;
 };
 
 static bool tfa989x_writeable_reg(struct device *dev, unsigned int reg)
@@ -302,39 +311,72 @@ static int tfa989x_hw_params(struct snd_pcm_substream *substream,
  * setting it before MANSCONF makes the manager clear it again and refuse to
  * leave the "wait for I2C settings" state.
  */
-static int tfa9872_amp_start(struct tfa989x *tfa989x)
+static int tfa9872_amp_arm(struct tfa989x *tfa989x)
 {
-	struct regmap *regmap = tfa989x->regmap;
-	unsigned int val;
-	int ret, i;
+	int ret;
 
-	for (i = 0; i < TFA9872_START_RETRIES; i++) {
-		ret = regmap_clear_bits(regmap, TFA9872_SYS_CONTROL0,
-					BIT(TFA9872_SYS_CONTROL0_PWDN));
-		if (ret)
-			return ret;
+	ret = regmap_clear_bits(tfa989x->regmap, TFA9872_SYS_CONTROL0,
+				BIT(TFA9872_SYS_CONTROL0_PWDN));
+	if (ret)
+		return ret;
 
-		/* MANSCONF does not read back as written */
-		ret = regmap_set_bits(regmap, TFA9872_SYS_CONTROL1,
-				      BIT(TFA9872_SYS_CONTROL1_MANSCONF));
-		if (ret)
-			return ret;
+	/* MANSCONF does not read back as written */
+	return regmap_set_bits(tfa989x->regmap, TFA9872_SYS_CONTROL1,
+			       BIT(TFA9872_SYS_CONTROL1_MANSCONF));
+}
 
-		usleep_range(1000, 2000);
+static void tfa9872_start_work_fn(struct work_struct *work)
+{
+	struct tfa989x *tfa989x = container_of(to_delayed_work(work),
+					       struct tfa989x, start_work);
+	struct device *dev = regmap_get_device(tfa989x->regmap);
+	unsigned int val = 0;
+	int ret;
 
-		ret = regmap_read(regmap, TFA9872_STATUS_FLAGS0, &val);
-		if (ret)
-			return ret;
+	guard(mutex)(&tfa989x->start_lock);
+	if (!tfa989x->amp_wanted)
+		return;
 
-		if (val & BIT(TFA9872_STATUS_FLAGS0_SWS))
-			return 0;
+	ret = regmap_read(tfa989x->regmap, TFA9872_STATUS_FLAGS0, &val);
+	if (!ret && (val & BIT(TFA9872_STATUS_FLAGS0_SWS)))
+		return;
+
+	if (++tfa989x->start_tries >= TFA9872_START_RETRIES) {
+		dev_warn(dev, "amplifier slow to start (status=%#x)\n", val);
+		return;
 	}
 
-	return -ETIMEDOUT;
+	if (!tfa9872_amp_arm(tfa989x))
+		mod_delayed_work(system_percpu_wq, &tfa989x->start_work,
+				 msecs_to_jiffies(TFA9872_START_POLL_MS));
+}
+
+static int tfa9872_amp_start(struct tfa989x *tfa989x)
+{
+	int ret;
+
+	guard(mutex)(&tfa989x->start_lock);
+	tfa989x->amp_wanted = true;
+	tfa989x->start_tries = 0;
+
+	ret = tfa9872_amp_arm(tfa989x);
+	if (ret) {
+		tfa989x->amp_wanted = false;
+		return ret;
+	}
+
+	mod_delayed_work(system_percpu_wq, &tfa989x->start_work,
+			 msecs_to_jiffies(TFA9872_START_POLL_MS));
+	return 0;
 }
 
 static int tfa9872_amp_stop(struct tfa989x *tfa989x)
 {
+	scoped_guard(mutex, &tfa989x->start_lock)
+		tfa989x->amp_wanted = false;
+
+	cancel_delayed_work(&tfa989x->start_work);
+
 	return regmap_set_bits(tfa989x->regmap, TFA9872_SYS_CONTROL0,
 			       BIT(TFA9872_SYS_CONTROL0_PWDN));
 }
@@ -344,7 +386,6 @@ static int tfa989x_trigger(struct snd_pcm_substream *substream, int cmd,
 {
 	struct snd_soc_component *component = dai->component;
 	struct tfa989x *tfa989x = snd_soc_component_get_drvdata(component);
-	int ret;
 
 	if (!tfa989x->rev->probus)
 		return 0;
@@ -353,18 +394,7 @@ static int tfa989x_trigger(struct snd_pcm_substream *substream, int cmd,
 	case SNDRV_PCM_TRIGGER_START:
 	case SNDRV_PCM_TRIGGER_RESUME:
 	case SNDRV_PCM_TRIGGER_PAUSE_RELEASE:
-		/*
-		 * The manager keeps bringing the amplifier up on its own, so a
-		 * slow start only costs the first few milliseconds of sound.
-		 * Failing the trigger would abort the whole PCM stream.
-		 */
-		ret = tfa9872_amp_start(tfa989x);
-		if (ret == -ETIMEDOUT) {
-			dev_warn(component->dev,
-				 "amplifier slow to start, continuing\n");
-			return 0;
-		}
-		return ret;
+		return tfa9872_amp_start(tfa989x);
 	case SNDRV_PCM_TRIGGER_STOP:
 	case SNDRV_PCM_TRIGGER_SUSPEND:
 	case SNDRV_PCM_TRIGGER_PAUSE_PUSH:
@@ -640,6 +670,7 @@ static int tfa989x_i2c_probe(struct i2c_client *i2c)
 		return -ENOMEM;
 
 	tfa989x->rev = rev;
+	mutex_init(&tfa989x->start_lock);
 	i2c_set_clientdata(i2c, tfa989x);
 
 	tfa989x->vddd_supply = devm_regulator_get(dev, "vddd");
@@ -668,6 +699,18 @@ static int tfa989x_i2c_probe(struct i2c_client *i2c)
 	ret = devm_add_action_or_reset(dev, tfa989x_regulator_disable, tfa989x);
 	if (ret)
 		return ret;
+
+	/*
+	 * Register delayed-work autocancel after regmap and vddd regulator so
+	 * devres LIFO teardown cancels start_work before disabling vddd or
+	 * freeing regmap.
+	 */
+	if (rev->probus) {
+		ret = devm_delayed_work_autocancel(dev, &tfa989x->start_work,
+						   tfa9872_start_work_fn);
+		if (ret)
+			return ret;
+	}
 
 	/* Bypass regcache for reset and init sequence */
 	regcache_cache_bypass(regmap, true);
